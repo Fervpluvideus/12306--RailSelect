@@ -182,4 +182,45 @@ class TestPlanner(unittest.TestCase):
             self.assertFalse(provider.stopped)
             self.assertEqual(provider.tickets('丙','丁','2026-12-05'),[{'train_code':'TEST'}])
         LIVE_CACHE.clear()
+    def test_join_known_returns_full_itinerary_and_seat_switch(self):
+        from agent_search import Search
+        search=Search(Demo(),'甲站','丁站','2026-12-05',DEFAULT.copy(),False,lambda fn,*a:fn(*a))
+        search.query_interval({'from':'甲站','to':'乙站','date':'2026-12-05'})
+        search.query_interval({'from':'乙站','to':'丁站','date':'2026-12-05'})
+        found=search.join_known(18)
+        self.assertGreater(found['complete_count'],0)
+        route=next(r['route'] for r in found['routes'] if r['route']['fare']==255)
+        self.assertTrue(route['connections'][0]['same_train'])
+        self.assertEqual(route['connections'][0]['station'],'乙站')
+        self.assertEqual(route['connections'][0]['from_seat'],'硬座')
+        self.assertEqual(route['connections'][0]['to_seat'],'硬卧')
+        self.assertEqual(route['legs'][-1]['arr'],'2026-12-06T08:00')
+    def test_query_onward_uses_actual_arrival_date(self):
+        from agent_search import Search
+        search=Search(Demo(),'甲站','丁站','2026-12-05',DEFAULT.copy(),False,lambda fn,*a:fn(*a))
+        data=search.query_interval({'from':'甲站','to':'丁站','date':'2026-12-05'})
+        lid=next(t for t in data['trains'] if t['train']=='K001')['tickets'][0]['id']
+        result=search.dispatch('query_onward',{'leg_id':lid,'to':'其他站'})
+        self.assertEqual(result['intervals'][0]['date'],'2026-12-06')
+    def test_resumable_session_retains_partial_routes(self):
+        from unittest.mock import patch
+        from search_session import start,step,cancel,SESSIONS
+        def tc(args):
+            return {'id':'q','type':'function','function':{'name':'query_intervals','arguments':json.dumps({'intervals':args},ensure_ascii=False)}}
+        responses=[{'choices':[{'message':{'tool_calls':[tc([{'from':'甲站','to':'乙站','date':'2026-12-05'}])],'reasoning_content':'mock'}}]},
+                   {'choices':[{'message':{'tool_calls':[tc([{'from':'乙站','to':'丁站','date':'2026-12-05'}])],'reasoning_content':'mock'}}]}]
+        token=start(Demo(),'甲站','丁站','2026-12-05',DEFAULT.copy(),'sk-test-a','deepseek-flash',False,300)
+        try:
+            with patch('search_session.model_request',side_effect=responses):
+                a=step(token,'sk-test-a','deepseek-flash',lambda fn,*args:fn(*args))
+                self.assertEqual(a['query_budget'],300)
+                self.assertEqual(a['queries'],1)
+                self.assertFalse(a['done'])
+                b=step(token,'sk-test-a','deepseek-flash',lambda fn,*args:fn(*args))
+                self.assertEqual(b['queries'],2)
+                self.assertTrue(b['results'])
+                self.assertEqual(b['match_status'],'verified_unranked')
+                with self.assertRaises(ValueError):step(token,'sk-other','deepseek-flash',lambda fn,*args:fn(*args))
+                self.assertNotIn('sk-test-a',repr(SESSIONS[token]))
+        finally:cancel(token,'sk-test-a','deepseek-flash')
 if __name__=='__main__': unittest.main()
