@@ -2,11 +2,22 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from planner import *
 from demo import Demo
 import webbrowser, math, hmac, base64, threading
+from collections import deque
 LIVE_LOCK=threading.Lock()
 AI_LOCK=threading.Lock()
 from urllib.parse import urlsplit
 CLOUD = os.environ.get("RENDER") == "true" or os.environ.get("RAIL_CLOUD") == "1"
 ACCESS = os.environ.get("RAIL_ACCESS_PASSWORD", "")
+PUBLIC = os.environ.get("RAIL_PUBLIC", "1") == "1"
+RATE_LOCK=threading.Lock()
+RATE={"ai":deque(),"rail":deque()}
+def allow_request(kind):
+    now=monotonic(); limit=8 if kind=="ai" else 20
+    with RATE_LOCK:
+        q=RATE[kind]
+        while q and now-q[0]>=60: q.popleft()
+        if len(q)>=limit: return False
+        q.append(now); return True
 
 
 def preferences(raw):
@@ -29,7 +40,7 @@ class Handler(BaseHTTPRequestHandler):
         body=data if isinstance(data,bytes) else json.dumps(data,ensure_ascii=False).encode()
         self.send_response(status); self.send_header('Content-Type',content); self.send_header('Content-Length',str(len(body))); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(body)
     def cloud_access(self):
-        if not CLOUD or not ACCESS: return True
+        if PUBLIC or not CLOUD or not ACCESS: return True
         expected = 'Basic ' + base64.b64encode(('railselect:'+ACCESS).encode()).decode()
         if hmac.compare_digest(self.headers.get('Authorization',''),expected): return True
         self.send_response(401); self.send_header('WWW-Authenticate','Basic realm="RailSelect"'); self.send_header('Content-Length','0'); self.end_headers(); return False
@@ -47,15 +58,15 @@ class Handler(BaseHTTPRequestHandler):
             origin=self.headers.get('Origin')
             allowed=os.environ.get('RENDER_EXTERNAL_URL','').rstrip('/') if CLOUD else 'http://127.0.0.1:8765'
             if origin and origin.rstrip('/')!=allowed: raise ValueError('拒绝跨站请求')
-            if CLOUD and path in ('/interpret','/agent') and not ACCESS: raise ValueError('公网 AI 需先设置访问密码')
+            if path in ('/interpret','/agent') and not allow_request('ai'): return self.send({'error':'AI 服务繁忙，请稍后重试'},429)
             n=int(self.headers['Content-Length']);
             if not 0<n<=20000: raise ValueError('请求大小不合法')
             data=json.loads(self.rfile.read(n))
             if path=='/agent':
                 from ai import ask_agent
                 live=data.get('live',True) is True
-                if live and CLOUD and (not ACCESS or os.environ.get('RAIL_ENABLE_LIVE')!='1'):
-                    raise ValueError('请先开启实时查询并设置网站访问密码')
+                if live and CLOUD and os.environ.get('RAIL_ENABLE_LIVE')!='1':
+                    raise ValueError('实时查询暂未启用')
                 def dispatch(name,args):
                     a,b,d=[str(args.get(k,'')).strip() for k in ('from','to','date')]
                     parsed=date.fromisoformat(d)
@@ -68,6 +79,7 @@ class Handler(BaseHTTPRequestHandler):
                     p=preferences(args)
                     p.update(train_limit=1,split_limit=1,transfer_limit=2,offline=False)
                     start=monotonic()
+                    if live and not allow_request('rail'): raise RuntimeError('铁路查询频率已达上限，请稍后重试')
                     if live and not LIVE_LOCK.acquire(blocking=False):
                         raise RuntimeError('服务器正在进行其他实时查询，请稍后重试')
                     try:
@@ -79,12 +91,14 @@ class Handler(BaseHTTPRequestHandler):
                     result['elapsed_seconds']=round(monotonic()-start,2)
                     return result
                 if not AI_LOCK.acquire(blocking=False): return self.send({'error':'已有 AI 查询正在执行，请稍后重试'},429)
-                try: result=ask_agent(str(data.get('text','')),dispatch,live)
+                try: result=ask_agent(str(data.get('text','')),dispatch,live,api_key=data.get('api_key',''),model=data.get('model','deepseek-flash'))
                 finally: AI_LOCK.release()
                 return self.send(result)
             if path=='/interpret':
                 from ai import interpret
-                extracted=interpret(str(data.get('text','')))
+                if not AI_LOCK.acquire(blocking=False): return self.send({'error':'已有 AI 查询正在执行，请稍后重试'},429)
+                try: extracted=interpret(str(data.get('text','')),api_key=data.get('api_key',''),model=data.get('model','deepseek-flash'))
+                finally: AI_LOCK.release()
                 preferences(extracted)
                 if 'date' in extracted: date.fromisoformat(extracted['date'])
                 return self.send(extracted)
@@ -93,10 +107,11 @@ class Handler(BaseHTTPRequestHandler):
             if not a or not b or a==b or max(len(a),len(b))>40: raise ValueError('请输入不同的有效车站名')
             live=data.get('live') is True
             if live:
-                if CLOUD and (not ACCESS or os.environ.get('RAIL_ENABLE_LIVE')!='1'): raise ValueError('公网实时查询尚未启用，请先设置访问密码并完成12306接口验证')
+                if CLOUD and os.environ.get('RAIL_ENABLE_LIVE')!='1': raise ValueError('公网实时查询尚未启用')
                 today=datetime.now(__import__('datetime').timezone(timedelta(hours=8))).date()
                 if not today<=date.fromisoformat(d)<=today+timedelta(days=14): raise ValueError('实时查询限定未来15天（含今日），具体起售时间以12306为准')
             else: a,b='甲站','丁站'; p['offline']=False
+            if live and not allow_request('rail'): return self.send({'error':'铁路查询频率已达上限，请稍后重试'},429)
             started=monotonic()
             if path=='/direct':
                 if live:
@@ -117,7 +132,14 @@ class Handler(BaseHTTPRequestHandler):
             else: result=plan(Demo(),a,b,d,p)
             result['live']=live; result['elapsed_seconds']=round(monotonic()-started,1)
             self.send(result)
-        except Exception as e: self.send({'error':str(e)[:250]},400)
+        except Exception as e:
+            # Never include raw provider errors or a credential in responses/logs.
+            if path in ('/agent','/interpret'):
+                msg=str(e)[:250] if isinstance(e,(ValueError,RuntimeError)) else 'AI 请求失败，请检查配置后重试'
+                key=data.get('api_key','') if 'data' in locals() and isinstance(data,dict) else ''
+                if isinstance(key,str) and key: msg=msg.replace(key,'[已隐藏]')
+                self.send({'error':msg},400)
+            else: self.send({'error':str(e)[:250]},400)
     def log_message(self,*args): pass
 
 if __name__=='__main__':
