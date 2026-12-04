@@ -63,7 +63,6 @@ class TestPlanner(unittest.TestCase):
         self.assertIsNone(row['seats'][0]['fare'])
     def test_agent_executes_real_tool_protocol(self):
         from unittest.mock import patch
-        from io import BytesIO
         from ai import ask_agent
         frames=[{'choices':[{'message':{'content':None,'tool_calls':[{'id':'test1','type':'function','function':{'name':'query_direct','arguments':'{"from":"甲站","to":"丁站","date":"2026-12-05"}'}}]}}]},
                 {'choices':[{'message':{'content':'已查询测试数据。'}}]}]
@@ -72,13 +71,27 @@ class TestPlanner(unittest.TestCase):
             if len(frames)==1:
                 self.assertEqual(body['messages'][-1]['role'],'tool')
                 self.assertEqual(body['messages'][-1]['tool_call_id'],'test1')
-            return BytesIO(json.dumps(frames.pop(0)).encode())
+            self.assertEqual(req.get_header('Authorization'),'Bearer sk-test-user-a')
+            self.assertNotIn('sk-test-user-a',req.data.decode())
+            self.assertEqual(req.full_url,'https://api.deepseek.com/chat/completions')
+            return frames.pop(0)
         def dispatch(name,args):
             self.assertEqual(name,'query_direct')
             return direct_trains(Demo(),args['from'],args['to'],args['date'])
-        with patch('ai.model_config',return_value=('http://127.0.0.1:11434/v1','','test')),patch('ai.urllib.request.urlopen',side_effect=respond):
-            result=ask_agent('模拟测试',dispatch,False)
+        with patch('ai.model_request',side_effect=respond):
+            result=ask_agent('模拟测试',dispatch,False,api_key='sk-test-user-a')
             self.assertEqual(result['tool_count'],1)
             self.assertEqual(len(result['evidence'][0]['result']['trains']),3)
             self.assertFalse(result['live'])
+    def test_byok_no_server_key_fallback(self):
+        from unittest.mock import patch
+        from ai import model_config
+        with patch.dict(os.environ,{'RAIL_AI_KEY':'sk-server-key','RAIL_AI_BASE':'https://example.invalid','RAIL_AI_MODEL':'wrong'}):
+            with self.assertRaises(ValueError): model_config()
+            self.assertEqual(model_config('sk-user-a'),('https://api.deepseek.com','sk-user-a','deepseek-flash'))
+            self.assertEqual(model_config('sk-user-b','deepseek-v4-pro'),('https://api.deepseek.com','sk-user-b','deepseek-v4-pro'))
+            with self.assertRaises(ValueError): model_config('sk-user-a','unknown')
+    def test_byok_reject_redirect(self):
+        from ai import NoRedirect
+        self.assertIsNone(NoRedirect().redirect_request(None,None,302,'redirect',{},'https://example.invalid'))
 if __name__=='__main__': unittest.main()
