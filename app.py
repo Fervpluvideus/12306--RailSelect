@@ -1,7 +1,8 @@
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from planner import *
 from demo import Demo
-import webbrowser, math, hmac, base64
+import webbrowser, math, hmac, base64, threading
+LIVE_LOCK=threading.Lock()
 from urllib.parse import urlsplit
 CLOUD = os.environ.get("RENDER") == "true" or os.environ.get("RAIL_CLOUD") == "1"
 ACCESS = os.environ.get("RAIL_ACCESS_PASSWORD", "")
@@ -64,7 +65,17 @@ class Handler(BaseHTTPRequestHandler):
                 today=datetime.now(__import__('datetime').timezone(timedelta(hours=8))).date()
                 if not today<=date.fromisoformat(d)<=today+timedelta(days=14): raise ValueError('实时查询限定未来15天（含今日），具体起售时间以12306为准')
             else: a,b='甲站','丁站'; p['offline']=False
-            result=plan(Live() if live else Demo(),a,b,d,p); result['live']=live
+            started=monotonic()
+            deep=data.get('search_depth')=='deep'
+            if live and not deep:
+                p.update(train_limit=1,split_limit=1,transfer_limit=2,offline=False)
+            if live and CLOUD: p['offline']=False
+            if live:
+                if not LIVE_LOCK.acquire(blocking=False): return self.send({'error':'服务器已有实时查询，请稍后重试'},429)
+                try: result=plan(Live(deep=deep),a,b,d,p)
+                finally: LIVE_LOCK.release()
+            else: result=plan(Demo(),a,b,d,p)
+            result['live']=live; result['elapsed_seconds']=round(monotonic()-started,1)
             self.send(result)
         except Exception as e: self.send({'error':str(e)[:250]},400)
     def log_message(self,*args): pass
@@ -74,4 +85,4 @@ if __name__=='__main__':
     port=int(os.environ.get('PORT','10000' if CLOUD else '8765'))
     print(f'铁路智选 listening on {host}:{port}',flush=True)
     if not CLOUD: webbrowser.open(f'http://{host}:{port}')
-    HTTPServer((host,port),Handler).serve_forever()
+    ThreadingHTTPServer((host,port),Handler).serve_forever()
