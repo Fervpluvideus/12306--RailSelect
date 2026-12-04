@@ -61,4 +61,24 @@ class TestPlanner(unittest.TestCase):
         self.assertFalse(row['can_buy'])
         self.assertEqual(row['seats'][0]['availability'],'无')
         self.assertIsNone(row['seats'][0]['fare'])
+    def test_agent_executes_real_tool_protocol(self):
+        from unittest.mock import patch
+        from io import BytesIO
+        from ai import ask_agent
+        frames=[{'choices':[{'message':{'content':None,'tool_calls':[{'id':'test1','type':'function','function':{'name':'query_direct','arguments':'{"from":"甲站","to":"丁站","date":"2026-12-05"}'}}]}}]},
+                {'choices':[{'message':{'content':'已查询测试数据。'}}]}]
+        def respond(req,**kwargs):
+            body=json.loads(req.data)
+            if len(frames)==1:
+                self.assertEqual(body['messages'][-1]['role'],'tool')
+                self.assertEqual(body['messages'][-1]['tool_call_id'],'test1')
+            return BytesIO(json.dumps(frames.pop(0)).encode())
+        def dispatch(name,args):
+            self.assertEqual(name,'query_direct')
+            return direct_trains(Demo(),args['from'],args['to'],args['date'])
+        with patch('ai.model_config',return_value=('http://127.0.0.1:11434/v1','','test')),patch('ai.urllib.request.urlopen',side_effect=respond):
+            result=ask_agent('模拟测试',dispatch,False)
+            self.assertEqual(result['tool_count'],1)
+            self.assertEqual(len(result['evidence'][0]['result']['trains']),3)
+            self.assertFalse(result['live'])
 if __name__=='__main__': unittest.main()
