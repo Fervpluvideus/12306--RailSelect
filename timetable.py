@@ -7,21 +7,55 @@ ROOT=Path(__file__).resolve().parent
 FEED=ROOT/'vendor'/'railway_gtfs.zip'
 SOURCE='https://github.com/wensimehrp/chinese-railway-gtfs'
 def fetch():
-    # One public release download at build time, not repeated scraping per visitor.
+    # The upstream workflow publishes output_gtfs.zip. Prefer that exact asset.
+    limit=128*1024*1024
+    candidates=[]; tags={}
     try:
-        req=urllib.request.Request('https://api.github.com/repos/wensimehrp/chinese-railway-gtfs/releases/latest',headers={'User-Agent':'RailSelect/1.0'})
-        with urllib.request.urlopen(req,timeout=12) as f: rel=json.load(f)
-        assets=[a for a in rel.get('assets',[]) if a.get('name','').lower().endswith('.zip') and 0<a.get('size',0)<=40000000]
-        if not assets:raise ValueError('no suitable GTFS zip')
-        asset=assets[0]
-        with urllib.request.urlopen(asset['browser_download_url'],timeout=25) as f: data=f.read(40000001)
-        if len(data)>40000000:raise ValueError('feed too large')
-        with zipfile.ZipFile(io.BytesIO(data)) as z:
-            if not all(any(n.rsplit('/',1)[-1]==x for n in z.namelist()) for x in ('stops.txt','stop_times.txt','trips.txt')):raise ValueError('invalid GTFS archive')
-        FEED.parent.mkdir(exist_ok=True);FEED.write_bytes(data)
-        FEED.with_suffix('.json').write_text(json.dumps({'source':SOURCE,'release':rel.get('tag_name'),'published_at':rel.get('published_at'),'license':'CC BY 4.0'}),encoding='utf-8')
-        print('GTFS timetable loaded:',rel.get('tag_name'),flush=True)
-    except Exception as e:print('GTFS optional download unavailable:',type(e).__name__,str(e)[:160],flush=True)
+        req=urllib.request.Request('https://api.github.com/repos/wensimehrp/chinese-railway-gtfs/releases?per_page=5',headers={'User-Agent':'RailSelect/1.0','Accept':'application/vnd.github+json'})
+        with urllib.request.urlopen(req,timeout=15) as f: releases=json.load(f)
+        for rel in releases:
+            if rel.get('draft') or rel.get('prerelease'):continue
+            print('GTFS release:',rel.get('tag_name'),'assets:',[(a.get('name'),a.get('size')) for a in rel.get('assets',[])],flush=True)
+            for a in rel.get('assets',[]):
+                if a.get('name')=='output_gtfs.zip':
+                    if a.get('size',0)>limit:
+                        print('GTFS asset exceeds 128 MiB safety limit',flush=True);continue
+                    u=a.get('browser_download_url','')
+                    if u.startswith(SOURCE+'/releases/download/'):
+                        candidates.append(u);tags[u]=rel
+    except Exception as e:print('GTFS metadata unavailable:',type(e).__name__,str(e)[:120],flush=True)
+    candidates.append(SOURCE+'/releases/latest/download/output_gtfs.zip')
+    FEED.parent.mkdir(exist_ok=True)
+    tmp=FEED.with_suffix('.part')
+    for url in dict.fromkeys(candidates):
+        try:
+            req=urllib.request.Request(url,headers={'User-Agent':'RailSelect/1.0'})
+            total=0
+            with urllib.request.urlopen(req,timeout=45) as f,tmp.open('wb') as out:
+                while True:
+                    chunk=f.read(262144)
+                    if not chunk:break
+                    total+=len(chunk)
+                    if total>limit:raise ValueError('compressed feed exceeds 128 MiB')
+                    out.write(chunk)
+            with zipfile.ZipFile(tmp) as z:
+                files={n.rsplit('/',1)[-1] for n in z.namelist()}
+                if not {'stops.txt','stop_times.txt','trips.txt'}<=files:raise ValueError('missing GTFS tables')
+                if sum(x.file_size for x in z.infolist())>512*1024*1024:raise ValueError('uncompressed feed exceeds 512 MiB')
+            # Validate the real index before replacing the previous snapshot.
+            top=Topology(tmp)
+            if not top.available:raise ValueError('GTFS index has no routes')
+            tmp.replace(FEED)
+            rel=tags.get(url,{})
+            FEED.with_suffix('.json').write_text(json.dumps({'source':SOURCE,'release':rel.get('tag_name') or 'latest','published_at':rel.get('published_at'),'license':'CC BY 4.0','stations':len(top.by_station),'routes':len(top.routes),'bytes':total}),encoding='utf-8')
+            print('GTFS timetable loaded:',len(top.by_station),'stations;',len(top.routes),'trips;',total,'bytes',flush=True)
+            return True
+        except Exception as e:
+            print('GTFS asset failed:',url,type(e).__name__,str(e)[:160],flush=True)
+        finally:
+            tmp.unlink(missing_ok=True)
+    print('GTFS download unavailable; retaining existing valid snapshot if present',flush=True)
+    return False
 class Topology:
     def __init__(self,path=FEED):
         self.coords={}; self.stops={}; self.out=defaultdict(set);self.incoming=defaultdict(set)
