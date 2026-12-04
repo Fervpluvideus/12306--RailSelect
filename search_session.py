@@ -17,8 +17,13 @@ SYSTEM=('你是铁路自主规划智能体。用户已输入结构化条件。'
         '提交的行程须从出发地到目的地，严禁编造时刻、余票、票价。'
         '不要只给查询日志；按性价比输出完整购票方案及取舍。若未找到完整方案，探索新枢纽或日期。'
         '不要重复查相同区间；不因某次接口失败就宣布无路线。'
-        '只在已获得足够有差异的方案、明确搜索无法继续或预算耗尽时停止。'
+        '只在已获得足够有差异且符合本次策略的方案、明确搜索无法继续或预算耗尽时停止。'
         '用户预算和最长耗时等硬限制不可违反；不能声称全网最优。')
+STRATEGY_PROMPTS={
+ 'balanced':('综合性价比：首要目标为票价与总耗时的实际权衡。直达、同车分段、高铁接高铁、高铁接普速、普速接普速都必须考虑，不强制混搭、不强制卧铺。尤其比较直达与多段票价之和；不要用最快或最便宜替代综合性价比。比较可行的省钱和提速方案，说明额外花费换来多少时间。'),
+ 'hsr_sleeper':('高铁＋卧铺：专项探索高铁坐席与夜间卧铺之间的异车接续。重点找晚班高铁接夜间卧铺并于次日抵达，或夜间卧铺接清晨高铁并于上午抵达；也允许合理的多段组合。优先比较全高铁过贵、全卧铺过慢时的折中方案。核验夜间卧铺覆盖、换乘等待与实际到达时刻。'),
+ 'classic_daynight':('纯普速昼座夜卧：仅普速列车硬座、硬卧、软卧。白天尽量硬座，夜间尽量卧铺；既探索同车换席，也探索不同普速车次接续。跨越多个昼夜时，围绕睡眠开始和结束分别使用 query_split 的 boundary 参数查真实经停站，尽量减少白天卧铺和夜间硬座。若无法完整覆盖睡眠，明确显示缺口，不得伪装成全夜卧铺。')
+}
 def clean():
     now=monotonic()
     for token,s in list(SESSIONS.items()):
@@ -32,7 +37,7 @@ def start(provider,a,b,d,p,key,model,live,budget):
     search=Search(provider,a,b,d,p,live,lambda fn,*args:fn(*args),budget)
     prefs={k:p[k] for k in ('budget','max_hours','sleep_start','sleep_end','min_transfer','max_wait','require_bed','split','transfer','mixed','hubs')}
     prefs.update({'from':a,'to':b,'date':d,'priority':p.get('priority','balanced'),'query_budget':budget})
-    prompt=SYSTEM+(' 当前为虚构模拟数据，只探索甲站、乙站、丁站。' if not live else '')
+    prompt=SYSTEM+' 本次专属策略：'+STRATEGY_PROMPTS.get(prefs['priority'],STRATEGY_PROMPTS['balanced'])+' 推荐理由只写1–2句，每条最多100个汉字，不复述行程，不使用内部字段名或英文变量。'+(' 当前为虚构模拟数据，只探索甲站、乙站、丁站。' if not live else '')
     s={'search':search,'key_hash':fingerprint(key),'model':model,'created':now,'touched':now,
        'lock':threading.Lock(),'prompt':prompt,'prefs':prefs,'messages':[],
        'rounds':0,'errors':[],'done':False,'summary':'','nudges':0,'fallback':[],'joined':0,'model_failures':0}
@@ -50,7 +55,7 @@ def snapshot(token,s):
             'match_status':'matched' if matches else 'verified_unranked' if fallback else 'searching' if not s['done'] else 'failed',
             'summary':s['summary'],'warnings':list(dict.fromkeys(search.provider.warnings[-15:]+s['errors'][-5:])),
             'trace':search.trace[-300:],'model_rounds':s['rounds'],'queries':search.calls,
-            'query_budget':search.budget,'total':len(matches) or len(fallback),
+            'query_budget':search.budget,'strategy':search.p.get('priority','balanced'),'total':len(matches) or len(fallback),
             'combinations_checked':s['joined'],'elapsed_seconds':round(monotonic()-s['created'],1)}
 def step(token,key,model,rail_call):
     base,key,model=model_config(key,model)
