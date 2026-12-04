@@ -268,4 +268,50 @@ class TestPlanner(unittest.TestCase):
         self.assertEqual(r['bed_hours'],8.0)
         self.assertEqual(r['strategy_metrics']['day_hsr_hours'],2.25)
         self.assertTrue(r['strategy_metrics']['high_speed_sleeper_transfer'])
+    def test_algorithm_no_model_credentials_and_three_strategies(self):
+        from algorithm_search import start,step,cancel
+        from unittest.mock import patch
+        for mode in ('balanced','hsr_sleeper','classic_daynight'):
+            p={**DEFAULT,'priority':mode,'hour_value':30}
+            with patch('ai.model_request',side_effect=AssertionError('algorithm must never call AI')):
+                v=start(Demo(),'甲站','丁站','2026-12-05',p,False,60)
+                token=v['session']
+                try:
+                    for _ in range(45):
+                        v=step(token,lambda fn,*args:fn(*args))
+                        if v['done']:break
+                    self.assertTrue(v['results'],mode)
+                    self.assertEqual(v['engine'],'algorithm')
+                    self.assertGreater(v['combinations_checked'],0)
+                    self.assertEqual(v['strategy'],mode)
+                    if mode=='hsr_sleeper':
+                        self.assertTrue(all(r['strategy_metrics']['high_speed_sleeper_transfer'] for r in v['results']))
+                    if mode=='classic_daynight':
+                        self.assertTrue(all(r['strategy_metrics']['pure_classic'] for r in v['results']))
+                        self.assertTrue(any(r['fare']==255 for r in v['results']))
+                finally:cancel(token)
+    def test_algorithm_balanced_ranking_and_pareto(self):
+        from agent_search import Search
+        p={**DEFAULT,'priority':'balanced','hour_value':30}
+        s=Search(Demo(),'甲站','丁站','2026-12-05',p,False,lambda fn,*a:fn(*a))
+        for a,b in [('甲站','丁站'),('甲站','乙站'),('乙站','丁站')]:
+            s.query_interval({'from':a,'to':b,'date':'2026-12-05'})
+        out=s.join_known(12,ranked=True)
+        self.assertTrue(out['routes'])
+        vals=[r['route']['algorithm_rank'] for r in out['routes']]
+        self.assertEqual(vals,sorted(vals))
+        self.assertTrue(out['pareto'])
+    def test_timetable_index_from_gtfs(self):
+        import tempfile,zipfile
+        from pathlib import Path
+        from timetable import Topology
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'feed.zip'
+            with zipfile.ZipFile(path,'w') as z:
+                z.writestr('stops.txt','stop_id,stop_name,stop_lat,stop_lon\na,甲站,30,110\nb,乙站,31,111\nc,丁站,32,112\n')
+                z.writestr('trips.txt','trip_id,trip_short_name\nx,G1\ny,K2\n')
+                z.writestr('stop_times.txt','trip_id,stop_id,stop_sequence\nx,a,1\nx,b,2\ny,b,1\ny,c,2\n')
+            top=Topology(path)
+            self.assertTrue(top.available)
+            self.assertIn('乙站',top.hubs('甲站','丁站'))
 if __name__=='__main__': unittest.main()
