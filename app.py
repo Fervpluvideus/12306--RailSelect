@@ -3,6 +3,7 @@ from planner import *
 from demo import Demo
 import webbrowser, math, hmac, base64, threading
 LIVE_LOCK=threading.Lock()
+AI_LOCK=threading.Lock()
 from urllib.parse import urlsplit
 CLOUD = os.environ.get("RENDER") == "true" or os.environ.get("RAIL_CLOUD") == "1"
 ACCESS = os.environ.get("RAIL_ACCESS_PASSWORD", "")
@@ -41,15 +42,46 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.cloud_access(): return
         path=urlsplit(self.path).path.rstrip('/') or '/'
-        if path not in ('/direct','/plan','/interpret'): return self.send({'error':'不存在'},404)
+        if path not in ('/direct','/plan','/interpret','/agent'): return self.send({'error':'不存在'},404)
         try:
             origin=self.headers.get('Origin')
             allowed=os.environ.get('RENDER_EXTERNAL_URL','').rstrip('/') if CLOUD else 'http://127.0.0.1:8765'
             if origin and origin.rstrip('/')!=allowed: raise ValueError('拒绝跨站请求')
-            if CLOUD and path=='/interpret' and not ACCESS: raise ValueError('公网 AI 需先设置访问密码')
+            if CLOUD and path in ('/interpret','/agent') and not ACCESS: raise ValueError('公网 AI 需先设置访问密码')
             n=int(self.headers['Content-Length']);
             if not 0<n<=20000: raise ValueError('请求大小不合法')
             data=json.loads(self.rfile.read(n))
+            if path=='/agent':
+                from ai import ask_agent
+                live=data.get('live',True) is True
+                if live and CLOUD and (not ACCESS or os.environ.get('RAIL_ENABLE_LIVE')!='1'):
+                    raise ValueError('请先开启实时查询并设置网站访问密码')
+                def dispatch(name,args):
+                    a,b,d=[str(args.get(k,'')).strip() for k in ('from','to','date')]
+                    parsed=date.fromisoformat(d)
+                    if not a or not b or a==b or max(len(a),len(b))>40:
+                        raise ValueError('需要两个不同的有效车站名')
+                    if live:
+                        today=datetime.now(__import__('datetime').timezone(timedelta(hours=8))).date()
+                        if not today<=parsed<=today+timedelta(days=14): raise ValueError('实时查询仅支持未来15天（含今日）')
+                    else: a,b='甲站','丁站'
+                    p=preferences(args)
+                    p.update(train_limit=1,split_limit=1,transfer_limit=2,offline=False)
+                    start=monotonic()
+                    if live and not LIVE_LOCK.acquire(blocking=False):
+                        raise RuntimeError('服务器正在进行其他实时查询，请稍后重试')
+                    try:
+                        provider=Live() if live else Demo()
+                        result=direct_trains(provider,a,b,d) if name=='query_direct' else plan(provider,a,b,d,p)
+                    finally:
+                        if live: LIVE_LOCK.release()
+                    result['live']=live
+                    result['elapsed_seconds']=round(monotonic()-start,2)
+                    return result
+                if not AI_LOCK.acquire(blocking=False): return self.send({'error':'已有 AI 查询正在执行，请稍后重试'},429)
+                try: result=ask_agent(str(data.get('text','')),dispatch,live)
+                finally: AI_LOCK.release()
+                return self.send(result)
             if path=='/interpret':
                 from ai import interpret
                 extracted=interpret(str(data.get('text','')))
