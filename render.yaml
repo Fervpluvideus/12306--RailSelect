@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: railselect
+    runtime: python
+    plan: free
+    buildCommand: python setup.py
+    startCommand: python app.py
+    healthCheckPath: /health
+    envVars:
+      - key: RAIL_CLOUD
+        value: '1'
+      - key: RAIL_ENABLE_LIVE
+        value: '0'
