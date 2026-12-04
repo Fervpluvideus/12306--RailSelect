@@ -4,7 +4,7 @@ from datetime import date, datetime, timedelta, timezone
 from time import monotonic
 from bisect import bisect_left,bisect_right
 from collections import defaultdict
-from planner import options, evaluate, avail, price, SEATS
+from planner import options, evaluate, avail, price, SEATS, dt, mins
 from ai import model_config, model_request
 
 def schema(name,description,props,required):
@@ -17,6 +17,8 @@ TOOLS=[
     schema('query_intervals','自主查询任意区间的真实直达车次、席别余票和票价。一次最多3个区间；返回列车ID及可核验车票ID。可以逐轮改变枢纽、日期。',{'intervals':{'type':'array','items':interval,'minItems':1,'maxItems':3}},['intervals']),
     schema('query_stops','查询已查到列车的实际经停站，用于发现同车分段、昼座夜卧的换段地点。',{'train_id':strtype},['train_id']),
     schema('query_transfer','查询12306官方中转建议，仅作线索；失败不代表没有其他路线，必须自行查区间核验。',interval['properties'],interval['required']),
+    schema('query_onward','以已查车票ID实际抵达的车站和日期为起点，自动查可衔接日期的下一段，不必猜日期。',{'leg_id':strtype,'to':strtype},['leg_id','to']),
+    schema('query_split','对已查列车查询经停站，根据用户睡眠开始时刻寻找最近经停站，核验该车分段席别。也可指定已知中间站。',{'train_id':strtype,'station':strtype},['train_id']),
     schema('join_queried','在你已经探索的区间中，自动核验跨日、同站及同车换席衔接。返回多种完整组合供你选择，不发送网络请求。',{},[]),
     schema('recommend_routes','提交你自行组合的完整路线，以实际车票ID依次连接，后端核验硬性条件与时间。可提交1–5个，按你认为的性价比排序，可在核验失败后继续搜索。',{'routes':{'type':'array','minItems':1,'maxItems':5,'items':{'type':'object','properties':{'legs':{'type':'array','items':strtype,'minItems':1,'maxItems':6},'label':strtype,'reason':strtype},'required':['legs','label','reason'],'additionalProperties':False}}},['routes'])
 ]
@@ -175,6 +177,41 @@ class Search:
 
     def dispatch(self,name,args):
         if name=='join_queried': return self.join_known()
+        if name=='query_onward':
+            leg=self.legs[args['leg_id']][0]
+            last=leg.arr+timedelta(hours=self.p['max_wait'])
+            days=[leg.arr.date()+timedelta(days=i) for i in range((last.date()-leg.arr.date()).days+1)]
+            return {'arrived_at':leg.arr.isoformat(timespec='minutes'),'station':leg.dest,
+                'intervals':[self.query_interval({'from':leg.dest,'to':args['to'],'date':d.isoformat()}) for d in days]}
+        if name=='query_split':
+            row,a,b,d=self.train_index[args['train_id']]
+            rows=self.query(self.provider.stops,row,a,b,d)
+            origin=row.get('from_station'); dest=row.get('to_station')
+            names=[x.get('station_name') for x in rows]
+            if origin not in names or dest not in names or names.index(origin)>=names.index(dest):
+                raise ValueError('经停站资料不足，无法确定真实换席站')
+            # Anchor to the queried boarding date and advance dates only on clock rollover.
+            clock=dt(d,row['start_time']); stops=[]
+            for x in rows[names.index(origin)+1:names.index(dest)]:
+                try:
+                    t=dt(clock.date().isoformat(),x['start_time'])
+                    while t<clock:t+=timedelta(days=1)
+                    clock=t; stops.append((x['station_name'],t))
+                except (ValueError,TypeError,KeyError):continue
+            end=dt(d,row['start_time'])+timedelta(minutes=mins(row['duration']))
+            stops=[(n,t) for n,t in stops if t<end]
+            if args.get('station'):stops=[(n,t) for n,t in stops if n==args['station']]
+            if not stops: raise ValueError('没有可核验的中间换席站')
+            targets=[dt(d,self.p['sleep_start'])+timedelta(days=i) for i in range(5)]
+            targets=[t for t in targets if dt(d,row['start_time'])<t<end]
+            n,t=min(stops,key=lambda st:min((abs((st[1]-x).total_seconds()) for x in targets),default=abs((st[1]-(dt(d,row['start_time'])+(end-dt(d,row['start_time']))/2)).total_seconds())))
+            self.trace.append({'action':'经停换席核验','train':row.get('train_code'),'from':origin,'to':n,'date':t.date().isoformat(),'count':len(stops)})
+            first=self.query_interval({'from':origin,'to':n,'date':d})
+            second=self.query_interval({'from':n,'to':dest,'date':t.date().isoformat()})
+            identity=row.get('train_no')+'@'+str(row.get('start_train_date') or '')
+            def filtered(info):
+                return {**info,'trains':[r for r in info.get('trains',[]) if any(self.legs[z['id']][0].identity==identity for z in r.get('tickets',[]))]}
+            return {'station':n,'departure_at':t.isoformat(timespec='minutes'),'intervals':[filtered(first),filtered(second)]}
         if name=='query_intervals':
             items=args.get('intervals',[])
             if not isinstance(items,list) or not 1<=len(items)<=3: raise ValueError('每次只能查询1–3个区间')
