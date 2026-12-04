@@ -103,7 +103,7 @@ class Handler(BaseHTTPRequestHandler):
                 if 'date' in extracted: date.fromisoformat(extracted['date'])
                 return self.send(extracted)
             if path=='/match':
-                from ai import match_candidates, model_config
+                from ai import model_config
                 model_config(data.get('api_key',''),data.get('model','deepseek-flash'))
             p=DEFAULT.copy() if path=='/direct' else preferences(data)
             p['ai_match']=path=='/match'
@@ -115,7 +115,7 @@ class Handler(BaseHTTPRequestHandler):
                 today=datetime.now(__import__('datetime').timezone(timedelta(hours=8))).date()
                 if not today<=date.fromisoformat(d)<=today+timedelta(days=14): raise ValueError('实时查询限定未来15天（含今日），具体起售时间以12306为准')
             else: a,b='甲站','丁站'; p['offline']=False
-            if live and not allow_request('rail'): return self.send({'error':'铁路查询频率已达上限，请稍后重试'},429)
+            if live and path!='/match' and not allow_request('rail'): return self.send({'error':'铁路查询频率已达上限，请稍后重试'},429)
             started=monotonic()
             if path=='/direct':
                 if live:
@@ -126,7 +126,24 @@ class Handler(BaseHTTPRequestHandler):
                 result['live']=live; result['elapsed_seconds']=round(monotonic()-started,2)
                 return self.send(result)
             deep=data.get('search_depth')=='deep'
-            if path=='/match': p['offline']=False
+            if path=='/match':
+                from agent_search import run_search
+                p['offline']=False
+                p['priority']=data.get('priority','balanced')
+                if p['priority'] not in ('balanced','cheap','sleep','fast','few_changes'): p['priority']='balanced'
+                if not AI_LOCK.acquire(blocking=False): return self.send({'error':'AI 服务繁忙，请稍后重试'},429)
+                try:
+                    provider=Live(deep=deep,adaptive=True) if live else Demo()
+                    def rail_call(fn,*args):
+                        if not live: return fn(*args)
+                        if not allow_request('rail'): raise RuntimeError('全站铁路查询频率达到上限')
+                        if not LIVE_LOCK.acquire(blocking=False): raise RuntimeError('铁路服务正在处理另一请求')
+                        try: return fn(*args)
+                        finally: LIVE_LOCK.release()
+                    result=run_search(provider,a,b,d,p,data.get('api_key',''),data.get('model','deepseek-flash'),live,rail_call,deep)
+                finally: AI_LOCK.release()
+                result['elapsed_seconds']=round(monotonic()-started,1)
+                return self.send(result)
             if live and not deep:
                 p.update(train_limit=1,split_limit=1,transfer_limit=2,offline=False)
             if live and CLOUD: p['offline']=False
@@ -136,32 +153,11 @@ class Handler(BaseHTTPRequestHandler):
                 finally: LIVE_LOCK.release()
             else: result=plan(Demo(),a,b,d,p)
             result['live']=live
-            if path=='/match':
-                result.pop('winners',None)
-                result['candidate_count']=len(result['results'])
-                result['match_status']='no_candidates'
-                if result['results']:
-                    priority=data.get('priority','balanced')
-                    if priority not in ('balanced','cheap','sleep','fast','few_changes'): priority='balanced'
-                    prefs={k:p[k] for k in ('budget','max_hours','sleep_start','sleep_end','require_bed','min_transfer','max_wait','split','transfer','mixed')}
-                    prefs.update(priority=priority,from_station=a,to_station=b,date=d)
-                    if not AI_LOCK.acquire(blocking=False):
-                        result['match_status']='failed'
-                        result['match_error']='AI 服务繁忙，以下仅为候选，尚未完成 AI 匹配'
-                    else:
-                        try:
-                            scope={'generated_count':result['total'],'sent_count':len(result['results']),'partial':result['partial'],'warnings':result['warnings']}
-                            result.update(match_candidates(result['results'],prefs,data.get('api_key',''),data.get('model','deepseek-flash'),live,scope))
-                            result['match_status']='matched'
-                        except (RuntimeError,ValueError) as e:
-                            result['match_status']='failed'
-                            result['match_error']=str(e)[:250]
-                        finally: AI_LOCK.release()
             result['elapsed_seconds']=round(monotonic()-started,1)
             self.send(result)
         except Exception as e:
             # Never include raw provider errors or a credential in responses/logs.
-            if path in ('/agent','/interpret'):
+            if path in ('/agent','/interpret','/match'):
                 msg=str(e)[:250] if isinstance(e,(ValueError,RuntimeError)) else 'AI 请求失败，请检查配置后重试'
                 key=data.get('api_key','') if 'data' in locals() and isinstance(data,dict) else ''
                 if isinstance(key,str) and key: msg=msg.replace(key,'[已隐藏]')
