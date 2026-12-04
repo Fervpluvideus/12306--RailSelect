@@ -54,7 +54,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.cloud_access(): return
         path=urlsplit(self.path).path.rstrip('/') or '/'
-        if path not in ('/direct','/plan','/interpret','/agent','/match','/match-step','/match-cancel'): return self.send({'error':'不存在'},404)
+        if path not in ('/direct','/plan','/interpret','/agent','/match','/match-step','/match-cancel','/algorithm','/algorithm-step','/algorithm-cancel'): return self.send({'error':'不存在'},404)
         try:
             origin=self.headers.get('Origin')
             allowed=os.environ.get('RENDER_EXTERNAL_URL','').rstrip('/') if CLOUD else 'http://127.0.0.1:8765'
@@ -63,6 +63,22 @@ class Handler(BaseHTTPRequestHandler):
             n=int(self.headers['Content-Length']);
             if not 0<n<=20000: raise ValueError('请求大小不合法')
             data=json.loads(self.rfile.read(n))
+            if path in ('/algorithm-step','/algorithm-cancel'):
+                from algorithm_search import step,cancel,TASKS
+                token=str(data.get('session',''))
+                if path=='/algorithm-cancel':
+                    cancel(token)
+                    return self.send({'ok':True})
+                e=TASKS.get(token)
+                if e is None:raise ValueError('规划任务已过期，请重新开始')
+                if e.live:
+                    if not LIVE_LOCK.acquire(False):return self.send({'busy':True,'retry_after':2})
+                    try:
+                        if not allow_request('rail'):return self.send({'busy':True,'retry_after':4})
+                        result=step(token,lambda fn,*args:fn(*args))
+                    finally:LIVE_LOCK.release()
+                else:result=step(token,lambda fn,*args:fn(*args))
+                return self.send(result)
             if path in ('/match-step','/match-cancel'):
                 from search_session import step,cancel
                 key=data.get('api_key',''); model=data.get('model','deepseek-flash')
@@ -138,7 +154,7 @@ class Handler(BaseHTTPRequestHandler):
                 today=datetime.now(__import__('datetime').timezone(timedelta(hours=8))).date()
                 if not today<=date.fromisoformat(d)<=today+timedelta(days=14): raise ValueError('实时查询限定未来15天（含今日），具体起售时间以12306为准')
             else: a,b='甲站','丁站'; p['offline']=False
-            if live and path!='/match' and not allow_request('rail'): return self.send({'error':'铁路查询频率已达上限，请稍后重试'},429)
+            if live and path not in ('/match','/algorithm') and not allow_request('rail'): return self.send({'error':'铁路查询频率已达上限，请稍后重试'},429)
             started=monotonic()
             if path=='/direct':
                 if live:
@@ -149,6 +165,13 @@ class Handler(BaseHTTPRequestHandler):
                 result['live']=live; result['elapsed_seconds']=round(monotonic()-started,2)
                 return self.send(result)
             deep=data.get('search_depth')=='deep'
+            if path=='/algorithm':
+                from algorithm_search import start
+                p['priority']=data.get('priority','balanced')
+                if p['priority'] not in ('balanced','hsr_sleeper','classic_daynight'):raise ValueError('无效出行策略')
+                if p['priority']=='classic_daynight':p['mixed']=False
+                elif p['priority']=='hsr_sleeper':p['mixed']=True
+                return self.send(start(Live(deep=True,adaptive=True) if live else Demo(),a,b,d,p,live,data.get('query_budget',300 if deep else 60)))
             if path=='/match':
                 from search_session import start
                 p['offline']=False
