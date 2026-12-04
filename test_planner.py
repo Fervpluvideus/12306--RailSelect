@@ -223,4 +223,49 @@ class TestPlanner(unittest.TestCase):
                 with self.assertRaises(ValueError):step(token,'sk-other','deepseek-flash',lambda fn,*args:fn(*args))
                 self.assertNotIn('sk-test-a',repr(SESSIONS[token]))
         finally:cancel(token,'sk-test-a','deepseek-flash')
+    def test_three_strategy_constraints(self):
+        from agent_search import Search
+        provider=Demo()
+        p={**DEFAULT,'priority':'balanced'}
+        search=Search(provider,'甲站','丁站','2026-12-05',p,False,lambda fn,*a:fn(*a))
+        first=search.query_interval({'from':'甲站','to':'乙站','date':'2026-12-05'})
+        second=search.query_interval({'from':'乙站','to':'丁站','date':'2026-12-05'})
+        direct=search.query_interval({'from':'甲站','to':'丁站','date':'2026-12-05'})
+        def lid(data,train,seat):
+            return next(z['id'] for t in data['trains'] if t['train']==train for z in t['tickets'] if z['seat']==seat)
+        hybrid=[lid(first,'G002','二等座'),lid(second,'Z003','硬卧')]
+        classic=[lid(first,'K001','硬座'),lid(second,'K001','硬卧')]
+        fast=[lid(direct,'G001','二等座')]
+        self.assertTrue(search.verify(fast))
+        self.assertTrue(search.verify(hybrid))
+        self.assertTrue(search.verify(classic))
+        p['priority']='hsr_sleeper'
+        self.assertTrue(search.verify(hybrid)['strategy_metrics']['high_speed_sleeper_transfer'])
+        with self.assertRaises(ValueError):search.verify(fast)
+        with self.assertRaises(ValueError):search.verify(classic)
+        p['priority']='classic_daynight'
+        route=search.verify(classic)
+        self.assertTrue(route['strategy_metrics']['pure_classic'])
+        self.assertEqual(route['strategy_metrics']['night_bed_hours'],8.0)
+        self.assertEqual(route['strategy_metrics']['day_hard_seat_hours'],7.83)
+        with self.assertRaises(ValueError):search.verify(hybrid)
+        with self.assertRaises(ValueError):search.verify(fast)
+        self.assertTrue(search.join_known()['routes'])
+    def test_balanced_allows_high_speed_to_high_speed(self):
+        from agent_search import Search
+        search=Search(Demo(),'甲站','丁站','2026-12-05',{**DEFAULT,'priority':'balanced'},False,lambda fn,*a:fn(*a))
+        a=Leg('G1','a@1','甲站','乙站',dt('2026-12-05','09:00'),dt('2026-12-05','11:00'),'second_class',80)
+        b=Leg('G2','b@1','乙站','丁站',dt('2026-12-05','11:45'),dt('2026-12-05','13:00'),'second_class',60)
+        search.legs={'L1':(a,'甲站','乙站'),'L2':(b,'乙站','丁站')}
+        self.assertEqual(search.verify(['L1','L2'])['fare'],140)
+    def test_sleeper_then_morning_high_speed(self):
+        from agent_search import Search
+        search=Search(Demo(),'甲站','丁站','2026-12-05',{**DEFAULT,'priority':'hsr_sleeper'},False,lambda fn,*a:fn(*a))
+        a=Leg('K1','a@1','甲站','乙站',dt('2026-12-05','22:00'),dt('2026-12-06','07:00'),'hard_sleeper',120)
+        b=Leg('G2','b@1','乙站','丁站',dt('2026-12-06','07:45'),dt('2026-12-06','10:00'),'second_class',90)
+        search.legs={'L1':(a,'甲站','乙站'),'L2':(b,'乙站','丁站')}
+        r=search.verify(['L1','L2'])
+        self.assertEqual(r['bed_hours'],8.0)
+        self.assertEqual(r['strategy_metrics']['day_hsr_hours'],2.25)
+        self.assertTrue(r['strategy_metrics']['high_speed_sleeper_transfer'])
 if __name__=='__main__': unittest.main()
