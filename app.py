@@ -1,0 +1,75 @@
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from planner import *
+from demo import Demo
+import webbrowser, math, hmac, base64
+from urllib.parse import urlsplit
+CLOUD = os.environ.get("RENDER") == "true" or os.environ.get("RAIL_CLOUD") == "1"
+ACCESS = os.environ.get("RAIL_ACCESS_PASSWORD", "")
+
+
+def preferences(raw):
+    p=DEFAULT.copy()
+    for k in ['sleep_start','sleep_end']:
+        if k in raw: time.fromisoformat(raw[k]); p[k]=raw[k]
+    if p['sleep_start']==p['sleep_end']: raise ValueError('睡眠起止时间不能相同')
+    for k,lo,hi in [('budget',1,100000),('max_hours',1,96),('hour_value',0,1000),('sleep_penalty',0,1000),('min_transfer',15,180),('max_wait',1,24)]:
+        if k in raw:
+            v=float(raw[k]);
+            if not math.isfinite(v) or not lo<=v<=hi: raise ValueError(k+' 超出允许范围')
+            p[k]=v
+    for k in ['require_bed','split','transfer','mixed','offline']:
+        if k in raw: p[k]=raw[k] is True
+    p['hubs']=[x.strip() for x in str(raw.get('hubs','')).split(',') if x.strip()][:3]
+    return p
+
+class Handler(BaseHTTPRequestHandler):
+    def send(self,data,status=200,content='application/json; charset=utf-8'):
+        body=data if isinstance(data,bytes) else json.dumps(data,ensure_ascii=False).encode()
+        self.send_response(status); self.send_header('Content-Type',content); self.send_header('Content-Length',str(len(body))); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(body)
+    def cloud_access(self):
+        if not CLOUD or not ACCESS: return True
+        expected = 'Basic ' + base64.b64encode(('railselect:'+ACCESS).encode()).decode()
+        if hmac.compare_digest(self.headers.get('Authorization',''),expected): return True
+        self.send_response(401); self.send_header('WWW-Authenticate','Basic realm="RailSelect"'); self.send_header('Content-Length','0'); self.end_headers(); return False
+    def do_GET(self):
+        if self.path=='/health': return self.send({'ok':True})
+        if not self.cloud_access(): return
+        if self.path=='/': self.send((ROOT/'index.html').read_bytes(),content='text/html; charset=utf-8')
+        else: self.send({'error':'不存在'},404)
+    def do_POST(self):
+        if not self.cloud_access(): return
+        if self.path not in ('/plan','/interpret'): return self.send({'error':'不存在'},404)
+        try:
+            origin=self.headers.get('Origin')
+            allowed=os.environ.get('RENDER_EXTERNAL_URL','').rstrip('/') if CLOUD else 'http://127.0.0.1:8765'
+            if origin and origin.rstrip('/')!=allowed: raise ValueError('拒绝跨站请求')
+            if CLOUD and self.path=='/interpret' and not ACCESS: raise ValueError('公网 AI 需先设置访问密码')
+            n=int(self.headers['Content-Length']);
+            if not 0<n<=20000: raise ValueError('请求大小不合法')
+            data=json.loads(self.rfile.read(n))
+            if self.path=='/interpret':
+                from ai import interpret
+                extracted=interpret(str(data.get('text','')))
+                preferences(extracted)
+                if 'date' in extracted: date.fromisoformat(extracted['date'])
+                return self.send(extracted)
+            p=preferences(data)
+            a,b,d=[str(data[k]).strip() for k in ('from','to','date')]; date.fromisoformat(d)
+            if not a or not b or a==b or max(len(a),len(b))>40: raise ValueError('请输入不同的有效车站名')
+            live=data.get('live') is True
+            if live:
+                if CLOUD and (not ACCESS or os.environ.get('RAIL_ENABLE_LIVE')!='1'): raise ValueError('公网实时查询尚未启用，请先设置访问密码并完成12306接口验证')
+                today=datetime.now(__import__('datetime').timezone(timedelta(hours=8))).date()
+                if not today<=date.fromisoformat(d)<=today+timedelta(days=14): raise ValueError('实时查询限定未来15天（含今日），具体起售时间以12306为准')
+            else: a,b='甲站','丁站'; p['offline']=False
+            result=plan(Live() if live else Demo(),a,b,d,p); result['live']=live
+            self.send(result)
+        except Exception as e: self.send({'error':str(e)[:250]},400)
+    def log_message(self,*args): pass
+
+if __name__=='__main__':
+    host='0.0.0.0' if CLOUD else '127.0.0.1'
+    port=int(os.environ.get('PORT','10000' if CLOUD else '8765'))
+    print(f'铁路智选 listening on {host}:{port}',flush=True)
+    if not CLOUD: webbrowser.open(f'http://{host}:{port}')
+    HTTPServer((host,port),Handler).serve_forever()
