@@ -1,0 +1,183 @@
+"""Model-directed railway search. No precomputed route pool, no invented tickets."""
+import json, urllib.request
+from datetime import date, datetime, timedelta, timezone
+from time import monotonic
+from planner import options, evaluate, avail, price, SEATS
+from ai import model_config, model_request
+
+def schema(name,description,props,required):
+    return {'type':'function','function':{'name':name,'description':description,'parameters':
+        {'type':'object','properties':props,'required':required,'additionalProperties':False}}}
+strtype={'type':'string'}
+interval={'type':'object','properties':{'from':strtype,'to':strtype,'date':strtype},
+          'required':['from','to','date'],'additionalProperties':False}
+TOOLS=[
+    schema('query_intervals','自主查询任意区间的真实直达车次、席别余票和票价。一次最多3个区间；返回列车ID及可核验车票ID。可以逐轮改变枢纽、日期。',{'intervals':{'type':'array','items':interval,'minItems':1,'maxItems':3}},['intervals']),
+    schema('query_stops','查询已查到列车的实际经停站，用于发现同车分段、昼座夜卧的换段地点。',{'train_id':strtype},['train_id']),
+    schema('query_transfer','查询12306官方中转建议，仅作线索；失败不代表没有其他路线，必须自行查区间核验。',interval['properties'],interval['required']),
+    schema('recommend_routes','提交你自行组合的完整路线，以实际车票ID依次连接，后端核验硬性条件与时间。可提交1–5个，按你认为的性价比排序，可在核验失败后继续搜索。',{'routes':{'type':'array','minItems':1,'maxItems':5,'items':{'type':'object','properties':{'legs':{'type':'array','items':strtype,'minItems':1,'maxItems':6},'label':strtype,'reason':strtype},'required':['legs','label','reason'],'additionalProperties':False}}},['routes'])
+]
+
+class Search:
+    def __init__(self,provider,a,b,d,p,live,rail_call,budget=16):
+        self.provider=provider; self.a=a; self.b=b; self.d=d; self.p=p; self.live=live
+        self.rail_call=rail_call; self.budget=budget; self.train_index={}; self.legs={}; self.queries={}
+        self.trace=[]; self.matches=[]; self.calls=0; self.stop_reason=''
+    def query(self,fn,*args):
+        if self.calls>=self.budget: raise RuntimeError('铁路查询预算用尽，请用已查询的票据ID组合路线')
+        self.calls+=1
+        prior=len(self.provider.warnings)
+        rows=self.rail_call(fn,*args)
+        warnings=self.provider.warnings[prior:]
+        if warnings and not rows: raise RuntimeError('；'.join(warnings)[:300])
+        return rows
+    def interval(self,args):
+        a,b,d=[str(args.get(k,'')).strip() for k in ('from','to','date')]
+        if not a or not b or a==b or max(len(a),len(b))>40: raise ValueError('区间车站无效')
+        dd=date.fromisoformat(d)
+        first=date.fromisoformat(self.d)
+        if not first<=dd<=first+timedelta(days=5): raise ValueError('区间日期超出本次行程范围')
+        if self.live:
+            today=datetime.now(timezone(timedelta(hours=8))).date()
+            if not today<=dd<=today+timedelta(days=14): raise ValueError('超出12306实时查询日期范围')
+        return a,b,d
+    def query_interval(self,args):
+        a,b,d=self.interval(args); k=(a,b,d)
+        if k in self.queries: return self.queries[k]
+        info={'from':a,'to':b,'date':d,'trains':[]}
+        try:
+            rows=self.query(self.provider.tickets,a,b,d)
+            for row in rows[:160]:
+                tid='T'+str(len(self.train_index)+1)
+                self.train_index[tid]=(row,a,b,d)
+                seats=[]
+                for leg in options([row],d):
+                    lid='L'+str(len(self.legs)+1)
+                    self.legs[lid]=(leg,a,b)
+                    seats.append({'id':lid,'seat':SEATS[leg.seat][0],'fare':leg.fare})
+                unknown=[SEATS[f][0] for f,(_,code) in SEATS.items() if avail(row.get(f)) and price((row.get('ticket_price') or {}).get(code)) is None]
+                info['trains'].append({'id':tid,'train':row.get('train_code'),'from':row.get('from_station'),'to':row.get('to_station'),'dep':row.get('start_time'),'arr':row.get('arrive_time'),'duration':row.get('duration'),'tickets':seats,'available_price_unknown':unknown})
+            info['returned_count']=len(rows)
+            info['truncated']=len(rows)>160
+            self.queries[k]=info
+            self.trace.append({'action':'区间查询','from':a,'to':b,'date':d,'count':len(rows),'verified_seats':sum(len(t['tickets']) for t in info['trains'])})
+        except (RuntimeError,ValueError,KeyError) as e:
+            info['error']=str(e)[:250]
+            self.trace.append({'action':'区间查询','from':a,'to':b,'date':d,'error':info['error']})
+        return info
+    def verify(self,ids):
+        if not isinstance(ids,list) or not 1<=len(ids)<=6 or len(set(ids))!=len(ids): raise ValueError('车票ID数量或重复项不合法')
+        records=[self.legs.get(x) for x in ids]
+        if any(x is None for x in records): raise ValueError('存在未查询或无票价的车票ID')
+        legs=[x[0] for x in records]
+        # Exact endpoints or station returned by a query explicitly made for the requested endpoint.
+        if self.a not in (legs[0].origin,records[0][1]) or self.b not in (legs[-1].dest,records[-1][2]):
+            raise ValueError('方案起终点不符合用户请求')
+        if legs[0].dep.date().isoformat()!=self.d: raise ValueError('出发日期不符')
+        for x,y in zip(legs,legs[1:]):
+            same=x.identity==y.identity and not x.identity.endswith('@')
+            gap=(y.dep-x.arr).total_seconds()/60
+            if x.dest!=y.origin: raise ValueError('不满足同站换乘')
+            if gap<0 or gap>self.p['max_wait']*60: raise ValueError('换乘时间不可行')
+            if same and (not self.p['split'] or gap>60): raise ValueError('同车接续不符合条件')
+            if not same and (not self.p['transfer'] or gap<self.p['min_transfer']): raise ValueError('异车换乘不符合条件')
+        if not self.p['mixed'] and len({x.train[0] in 'GDC' for x in legs})>1: raise ValueError('不允许高普混搭')
+        result=evaluate(legs,self.p)
+        if result is None: raise ValueError('超出预算、最长耗时或卧铺硬性约束')
+        result.pop('score',None)
+        return result
+    def dispatch(self,name,args):
+        if name=='query_intervals':
+            items=args.get('intervals',[])
+            if not isinstance(items,list) or not 1<=len(items)<=3: raise ValueError('每次只能查询1–3个区间')
+            out=[]
+            for item in items:
+                try: out.append(self.query_interval(item))
+                except (ValueError,TypeError,AttributeError) as e: out.append({'error':str(e)[:180]})
+            return {'intervals':out,'remaining_queries':max(0,self.budget-self.calls)}
+        if name=='query_stops':
+            row,a,b,d=self.train_index[args['train_id']]
+            rows=self.query(self.provider.stops,row,a,b,d)
+            self.trace.append({'action':'经停站查询','train':row.get('train_code'),'count':len(rows)})
+            return {'train':row.get('train_code'),'stops':[{k:s[k] for k in ('station_name','start_time','arrive_time','station_no') if k in s} for s in rows[:100]]}
+        if name=='query_transfer':
+            a,b,d=self.interval(args)
+            try:
+                rows=self.query(self.provider.transfer,a,b,d)
+                self.trace.append({'action':'官方中转建议','from':a,'to':b,'date':d,'count':len(rows)})
+                return {'suggestions':[{k:r.get(k) for k in ('from_station','middle_station','to_station','first_leg_train_code','second_leg_train_code')} for r in rows[:30]]}
+            except (RuntimeError,ValueError) as e:
+                self.trace.append({'action':'官方中转建议','from':a,'to':b,'date':d,'error':str(e)[:180]})
+                return {'error':str(e)[:180],'hint':'继续自行选择枢纽并查询区间，不能据此断定无路线'}
+        if name=='recommend_routes':
+            proposed=args.get('routes',[])
+            if not isinstance(proposed,list) or not 1<=len(proposed)<=5: raise ValueError('每次提交1–5个方案')
+            accepted=[]; rejected=[]; seen=set()
+            for i,m in enumerate(proposed):
+                try:
+                    ids=m['legs']; route=self.verify(ids)
+                    if tuple(ids) in seen: continue
+                    seen.add(tuple(ids)); accepted.append({'id':str(i+1),'label':str(m['label'])[:50],'reason':str(m['reason'])[:500],'route':route})
+                except (ValueError,TypeError,KeyError,AttributeError) as e: rejected.append({'index':i+1,'error':str(e)[:180]})
+            if accepted: self.matches=accepted
+            return {'accepted':[{k:m[k] for k in ('id','label','route')} for m in accepted],'rejected':rejected}
+        raise ValueError('不支持该工具')
+
+def run_search(provider,a,b,d,p,api_key,model,live,rail_call,deep=True):
+    base,key,model=model_config(api_key,model)
+    deadline=monotonic()+(110 if deep else 65)
+    budget=20 if deep else 9
+    if hasattr(provider,'deadline'): provider.deadline=deadline; provider.limit=budget
+    search=Search(provider,a,b,d,p,live,rail_call,budget)
+    pref={k:p[k] for k in ('budget','max_hours','sleep_start','sleep_end','min_transfer','max_wait','require_bed','split','transfer','mixed','hubs')}
+    pref.update({'from':a,'to':b,'date':d,'priority':p.get('priority','balanced'),'rail_query_budget':budget})
+    sys=('你是自主铁路路线搜索智能体，不是候选排序器。用户已填写结构化出行条件。'
+         '必须先自主决定探索哪些铁路区间和枢纽，再调用查询工具；根据实际结果迭代。'
+         '不能只依赖直达或官方中转建议。对长距离先考虑终点接入铁路走廊和多个枢纽，'
+         '从起点和终点双向探索，跨日按真实到发时间查询；必要时查询列车经停站做昼座夜卧、同车分段。'
+         '官方中转接口失败、某区间无票或缺价格时要改变策略，不能立即宣布没有方案。'
+         '每次可批量查1–3个区间，避免重复查询。尽早将已验证的可行方案提交 recommend_routes，'
+         '再继续找更好的组合；请保留最终推荐顺序，最多5个方案。所有车票必须是查询返回的 L 编号，'
+         'T 编号只用于经停站查询；不得猜测车次、票价、余票。'
+         '遵守硬性条件；模型独立判断性价比，考虑舒适、时间、换乘风险。'
+         '如果查询预算不足、无法核实或没有可行结果，请说明具体限制，不能声称全网最优。'
+         '工具查询记录不是完整网络图，所有结论限于已查询数据。')
+    if not live: sys+=' 当前数据全为虚构测试；请从甲站到丁站，探索乙站。'
+    messages=[{'role':'system','content':sys},{'role':'user','content':json.dumps(pref,ensure_ascii=False)}]
+    model_rounds=0; summary=''; errors=[]; nudged=False
+    for _ in range(9 if deep else 5):
+        remaining=deadline-monotonic()
+        if remaining<3: search.stop_reason='达到搜索时间预算'; break
+        payload={'model':model,'messages':messages,'tools':TOOLS,'tool_choice':'auto','thinking':{'type':'enabled'},'max_tokens':2800}
+        req=urllib.request.Request(base+'/chat/completions',json.dumps(payload,ensure_ascii=False).encode(),{'Authorization':'Bearer '+key,'Content-Type':'application/json'})
+        try:
+            model_rounds+=1
+            msg=model_request(req,timeout=min(35,remaining))['choices'][0]['message']
+        except (RuntimeError,ValueError,KeyError,IndexError,TypeError) as e:
+            errors.append(str(e)[:200]); search.stop_reason='模型请求失败或超时'; break
+        tc=msg.get('tool_calls') or []
+        assistant={'role':'assistant','content':msg.get('content') or '', 'reasoning_content':msg.get('reasoning_content') or ''}
+        if tc: assistant['tool_calls']=tc
+        messages.append(assistant)
+        if not tc:
+            summary=str(msg.get('content') or '')[:1600]
+            if not search.matches and not nudged and search.calls<budget and remaining>8:
+                nudged=True
+                messages.append({'role':'user','content':'请继续使用查询工具，探索其他区间或提交已查询票据ID组成的路线，不要仅输出文字。'})
+                continue
+            break
+        for i,t in enumerate(tc):
+            try:
+                args=json.loads(t['function']['arguments'])
+                if not isinstance(args,dict): raise ValueError('工具参数格式错误')
+                if i>=6 or monotonic()>=deadline-1: result={'error':'本轮工具数量或时间预算用尽'}
+                else: result=search.dispatch(t['function']['name'],args)
+            except (ValueError,RuntimeError,TypeError,KeyError,AttributeError) as e: result={'error':str(e)[:250]}
+            messages.append({'role':'tool','tool_call_id':t['id'],'content':json.dumps(result,ensure_ascii=False)})
+    else: search.stop_reason='达到模型迭代轮数上限'
+    warnings=list(dict.fromkeys(provider.warnings+errors+([search.stop_reason] if search.stop_reason else [])))
+    return {'matches':search.matches,'results':[m['route'] for m in search.matches],
+            'summary':summary or ('已核验 AI 自主组合的路线。' if search.matches else '本轮没有核验成功的完整路线，不代表没有其他路线。'),
+            'match_status':'matched' if search.matches else 'failed','match_error':'' if search.matches else ('；'.join(errors) or '本轮自主搜索未能核验完整路线，请参考查询记录与限制。'),
+            'trace':search.trace,'model_rounds':model_rounds,'queries':search.calls,'candidate_count':len(search.matches),'total':len(search.matches),
+            'warnings':warnings,'partial':bool(search.stop_reason or warnings),'live':live}
