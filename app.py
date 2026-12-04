@@ -2,6 +2,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from planner import *
 from demo import Demo
 import webbrowser, math, hmac, base64, threading
+from time import sleep
 from collections import deque
 LIVE_LOCK=threading.Lock()
 AI_LOCK=threading.Lock()
@@ -53,7 +54,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.cloud_access(): return
         path=urlsplit(self.path).path.rstrip('/') or '/'
-        if path not in ('/direct','/plan','/interpret','/agent','/match'): return self.send({'error':'不存在'},404)
+        if path not in ('/direct','/plan','/interpret','/agent','/match','/match-step','/match-cancel'): return self.send({'error':'不存在'},404)
         try:
             origin=self.headers.get('Origin')
             allowed=os.environ.get('RENDER_EXTERNAL_URL','').rstrip('/') if CLOUD else 'http://127.0.0.1:8765'
@@ -62,6 +63,28 @@ class Handler(BaseHTTPRequestHandler):
             n=int(self.headers['Content-Length']);
             if not 0<n<=20000: raise ValueError('请求大小不合法')
             data=json.loads(self.rfile.read(n))
+            if path in ('/match-step','/match-cancel'):
+                from search_session import step,cancel
+                key=data.get('api_key',''); model=data.get('model','deepseek-flash')
+                token=str(data.get('session',''))
+                if path=='/match-cancel':
+                    cancel(token,key,model)
+                    return self.send({'ok':True})
+                if not AI_LOCK.acquire(False): return self.send({'busy':True,'retry_after':4})
+                try:
+                    def rail_call(fn,*args):
+                        until=monotonic()+60
+                        while True:
+                            if LIVE_LOCK.acquire(False):
+                                if allow_request('rail'):break
+                                LIVE_LOCK.release()
+                            if monotonic()>=until:raise RuntimeError('铁路查询限流，请稍后继续')
+                            sleep(1)
+                        try:return fn(*args)
+                        finally:LIVE_LOCK.release()
+                    result=step(token,key,model,rail_call)
+                finally:AI_LOCK.release()
+                return self.send(result)
             if path=='/agent':
                 from ai import ask_agent
                 live=data.get('live',True) is True
@@ -127,23 +150,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(result)
             deep=data.get('search_depth')=='deep'
             if path=='/match':
-                from agent_search import run_search
+                from search_session import start
                 p['offline']=False
                 p['priority']=data.get('priority','balanced')
                 if p['priority'] not in ('balanced','cheap','sleep','fast','few_changes'): p['priority']='balanced'
-                if not AI_LOCK.acquire(blocking=False): return self.send({'error':'AI 服务繁忙，请稍后重试'},429)
-                try:
-                    provider=Live(deep=deep,adaptive=True) if live else Demo()
-                    def rail_call(fn,*args):
-                        if not live: return fn(*args)
-                        if not allow_request('rail'): raise RuntimeError('全站铁路查询频率达到上限')
-                        if not LIVE_LOCK.acquire(blocking=False): raise RuntimeError('铁路服务正在处理另一请求')
-                        try: return fn(*args)
-                        finally: LIVE_LOCK.release()
-                    result=run_search(provider,a,b,d,p,data.get('api_key',''),data.get('model','deepseek-flash'),live,rail_call,deep)
-                finally: AI_LOCK.release()
-                result['elapsed_seconds']=round(monotonic()-started,1)
-                return self.send(result)
+                budget=int(data.get('query_budget',300 if deep else 60))
+                provider=Live(deep=True,adaptive=True) if live else Demo()
+                token=start(provider,a,b,d,p,data.get('api_key',''),data.get('model','deepseek-flash'),live,budget)
+                return self.send({'session':token,'done':False,'live':live,'query_budget':max(9,min(300,budget))})
             if live and not deep:
                 p.update(train_limit=1,split_limit=1,transfer_limit=2,offline=False)
             if live and CLOUD: p['offline']=False
@@ -157,7 +171,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send(result)
         except Exception as e:
             # Never include raw provider errors or a credential in responses/logs.
-            if path in ('/agent','/interpret','/match'):
+            if path in ('/agent','/interpret','/match','/match-step','/match-cancel'):
                 msg=str(e)[:250] if isinstance(e,(ValueError,RuntimeError)) else 'AI 请求失败，请检查配置后重试'
                 key=data.get('api_key','') if 'data' in locals() and isinstance(data,dict) else ''
                 if isinstance(key,str) and key: msg=msg.replace(key,'[已隐藏]')
