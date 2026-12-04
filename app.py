@@ -153,7 +153,9 @@ class Handler(BaseHTTPRequestHandler):
                 from search_session import start
                 p['offline']=False
                 p['priority']=data.get('priority','balanced')
-                if p['priority'] not in ('balanced','cheap','sleep','fast','few_changes'): p['priority']='balanced'
+                if p['priority'] not in ('balanced','hsr_sleeper','classic_daynight'): raise ValueError('无效的出行策略')
+                if p['priority']=='classic_daynight': p['mixed']=False
+                elif p['priority']=='hsr_sleeper': p['mixed']=True
                 budget=int(data.get('query_budget',300 if deep else 60))
                 provider=Live(deep=True,adaptive=True) if live else Demo()
                 token=start(provider,a,b,d,p,data.get('api_key',''),data.get('model','deepseek-flash'),live,budget)
