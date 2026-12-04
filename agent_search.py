@@ -2,6 +2,8 @@
 import json, urllib.request
 from datetime import date, datetime, timedelta, timezone
 from time import monotonic
+from bisect import bisect_left,bisect_right
+from collections import defaultdict
 from planner import options, evaluate, avail, price, SEATS
 from ai import model_config, model_request
 
@@ -15,6 +17,7 @@ TOOLS=[
     schema('query_intervals','自主查询任意区间的真实直达车次、席别余票和票价。一次最多3个区间；返回列车ID及可核验车票ID。可以逐轮改变枢纽、日期。',{'intervals':{'type':'array','items':interval,'minItems':1,'maxItems':3}},['intervals']),
     schema('query_stops','查询已查到列车的实际经停站，用于发现同车分段、昼座夜卧的换段地点。',{'train_id':strtype},['train_id']),
     schema('query_transfer','查询12306官方中转建议，仅作线索；失败不代表没有其他路线，必须自行查区间核验。',interval['properties'],interval['required']),
+    schema('join_queried','在你已经探索的区间中，自动核验跨日、同站及同车换席衔接。返回多种完整组合供你选择，不发送网络请求。',{},[]),
     schema('recommend_routes','提交你自行组合的完整路线，以实际车票ID依次连接，后端核验硬性条件与时间。可提交1–5个，按你认为的性价比排序，可在核验失败后继续搜索。',{'routes':{'type':'array','minItems':1,'maxItems':5,'items':{'type':'object','properties':{'legs':{'type':'array','items':strtype,'minItems':1,'maxItems':6},'label':strtype,'reason':strtype},'required':['legs','label','reason'],'additionalProperties':False}}},['routes'])
 ]
 
@@ -56,7 +59,7 @@ class Search:
                     self.legs[lid]=(leg,a,b)
                     seats.append({'id':lid,'seat':SEATS[leg.seat][0],'fare':leg.fare})
                 unknown=[SEATS[f][0] for f,(_,code) in SEATS.items() if avail(row.get(f)) and price((row.get('ticket_price') or {}).get(code)) is None]
-                info['trains'].append({'id':tid,'train':row.get('train_code'),'from':row.get('from_station'),'to':row.get('to_station'),'dep':row.get('start_time'),'arr':row.get('arrive_time'),'duration':row.get('duration'),'tickets':seats,'available_price_unknown':unknown})
+                info['trains'].append({'id':tid,'train':row.get('train_code'),'from':row.get('from_station'),'to':row.get('to_station'),'dep':row.get('start_time'),'arr':row.get('arrive_time'),'duration':row.get('duration'),'departure_at':(self.legs[seats[0]['id']][0].dep.isoformat(timespec='minutes') if seats else None),'arrival_at':(self.legs[seats[0]['id']][0].arr.isoformat(timespec='minutes') if seats else None),'tickets':seats,'available_price_unknown':unknown})
             info['returned_count']=len(rows)
             info['truncated']=len(rows)>160
             self.queries[k]=info
@@ -85,8 +88,93 @@ class Search:
         result=evaluate(legs,self.p)
         if result is None: raise ValueError('超出预算、最长耗时或卧铺硬性约束')
         result.pop('score',None)
+        result['connections']=[]
+        for x,y in zip(legs,legs[1:]):
+            same=x.identity==y.identity and not x.identity.endswith('@')
+            result['connections'].append({'station':x.dest,'arrival':x.arr.isoformat(timespec='minutes'),'departure':y.dep.isoformat(timespec='minutes'),'minutes':int((y.dep-x.arr).total_seconds()/60),'same_train':same,'from_seat':SEATS[x.seat][0],'to_seat':SEATS[y.seat][0]})
         return result
+
+    def join_known(self,limit=18):
+        # Time-aware graph joining is arithmetic, not a fixed recommendation score.
+        # Only search the segments the model has chosen to query.
+        starts=[]; by_station=defaultdict(list)
+        for lid,(leg,qa,qb) in self.legs.items():
+            by_station[leg.origin].append((leg.dep,lid))
+            if (leg.origin==self.a or qa==self.a) and leg.dep.date().isoformat()==self.d:
+                starts.append((lid,))
+        for station in by_station: by_station[station].sort()
+        starts.sort(key=lambda ids:(self.legs[ids[0]][0].dep,self.legs[ids[0]][0].fare))
+        complete=[]; seen=set(); explored=0
+        def retain(paths,n):
+            if len(paths)<=n: return paths
+            def measures(ids):
+                ls=[self.legs[i][0] for i in ids]
+                fare=sum(l.fare for l in ls)
+                dur=(ls[-1].arr-ls[0].dep).total_seconds()/60
+                from planner import night_minutes,BEDS
+                bed=sum(night_minutes(l.dep,l.arr,self.p['sleep_start'],self.p['sleep_end']) for l in ls if l.seat in BEDS)
+                return fare,dur,-bed,ls[-1].arr
+            metrics={ids:measures(ids) for ids in paths}
+            orders=[sorted(paths,key=lambda x:(metrics[x][i],metrics[x][0])) for i in range(4)]
+            out=[]; used=set()
+            for j in range(max(len(q) for q in orders)):
+                for q in orders:
+                    if j<len(q) and q[j] not in used:
+                        used.add(q[j]); out.append(q[j])
+                        if len(out)>=n:return out
+            return out
+        frontier=retain(starts,900)
+        for depth in range(6):
+            nxt=[]
+            for ids in frontier:
+                last,_,qb=self.legs[ids[-1]]
+                if last.dest==self.b or qb==self.b:
+                    try:
+                        route=self.verify(list(ids))
+                        if ids not in seen:
+                            seen.add(ids); complete.append((ids,route))
+                    except ValueError:pass
+                    continue
+                if depth==5:continue
+                visited={self.legs[i][0].origin for i in ids}
+                items=by_station.get(last.dest,[])
+                lo=bisect_left(items,(last.arr,''))
+                hi=bisect_right(items,(last.arr+timedelta(hours=self.p['max_wait']),'\uffff'))
+                first=self.legs[ids[0]][0]
+                paid=sum(self.legs[i][0].fare for i in ids)
+                for _,lid in items[lo:hi]:
+                    if explored>=40000: break
+                    explored+=1
+                    leg=self.legs[lid][0]
+                    if lid in ids or leg.dest in visited or paid+leg.fare>self.p['budget'] or (leg.arr-first.dep).total_seconds()>self.p['max_hours']*3600:continue
+                    same=last.identity==leg.identity and not last.identity.endswith('@')
+                    gap=(leg.dep-last.arr).total_seconds()/60
+                    if same and (not self.p['split'] or gap>60):continue
+                    if not same and (not self.p['transfer'] or gap<self.p['min_transfer']):continue
+                    nxt.append(ids+(lid,))
+                if explored>=40000: break
+            if not nxt:break
+            frontier=retain(nxt,900)
+        # Give each route family and independent dimension a chance.
+        chosen=[]
+        families=defaultdict(list)
+        for ids,r in complete:
+            families[(r['mixed'],r['seat_switches']>0,r['transfers']>0)].append((ids,r))
+        criteria=[lambda r:(r['fare'],r['hours']),lambda r:(r['hours'],r['fare']),
+                  lambda r:(r['night_hours']-r['bed_hours'],-r['bed_hours'],r['fare']),
+                  lambda r:(r['transfers'],r['seat_switches'],r['fare'])]
+        added=set()
+        def add(item):
+            if item[0] not in added and len(chosen)<limit: added.add(item[0]); chosen.append(item)
+        for group in families.values():
+            for metric in criteria:add(min(group,key=lambda x:metric(x[1])))
+        for metric in criteria:
+            for item in sorted(complete,key=lambda x:metric(x[1]))[:limit]:add(item)
+        return {'routes':[{'legs':list(ids),'route':r} for ids,r in chosen],
+                'complete_count':len(complete),'connections_examined':explored,'bounded':True}
+
     def dispatch(self,name,args):
+        if name=='join_queried': return self.join_known()
         if name=='query_intervals':
             items=args.get('intervals',[])
             if not isinstance(items,list) or not 1<=len(items)<=3: raise ValueError('每次只能查询1–3个区间')
