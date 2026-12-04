@@ -4,7 +4,7 @@ from datetime import date, datetime, timedelta, timezone
 from time import monotonic
 from bisect import bisect_left,bisect_right
 from collections import defaultdict
-from planner import options, evaluate, avail, price, SEATS, dt, mins
+from planner import options, evaluate, avail, price, SEATS, dt, mins, night_minutes, BEDS
 from ai import model_config, model_request
 
 def schema(name,description,props,required):
@@ -18,10 +18,52 @@ TOOLS=[
     schema('query_stops','查询已查到列车的实际经停站，用于发现同车分段、昼座夜卧的换段地点。',{'train_id':strtype},['train_id']),
     schema('query_transfer','查询12306官方中转建议，仅作线索；失败不代表没有其他路线，必须自行查区间核验。',interval['properties'],interval['required']),
     schema('query_onward','以已查车票ID实际抵达的车站和日期为起点，自动查可衔接日期的下一段，不必猜日期。',{'leg_id':strtype,'to':strtype},['leg_id','to']),
-    schema('query_split','对已查列车查询经停站，根据用户睡眠开始时刻寻找最近经停站，核验该车分段席别。也可指定已知中间站。',{'train_id':strtype,'station':strtype},['train_id']),
+    schema('query_split','对已查列车查询经停站，根据入睡或起床时刻寻找最近经停站，核验该车分段席别。也可指定已知中间站。',{'train_id':strtype,'station':strtype,'boundary':{'type':'string','enum':['sleep_start','sleep_end']}},['train_id']),
     schema('join_queried','在你已经探索的区间中，自动核验跨日、同站及同车换席衔接。返回多种完整组合供你选择，不发送网络请求。',{},[]),
     schema('recommend_routes','提交你自行组合的完整路线，以实际车票ID依次连接，后端核验硬性条件与时间。可提交1–5个，按你认为的性价比排序，可在核验失败后继续搜索。',{'routes':{'type':'array','minItems':1,'maxItems':5,'items':{'type':'object','properties':{'legs':{'type':'array','items':strtype,'minItems':1,'maxItems':6},'label':strtype,'reason':strtype},'required':['legs','label','reason'],'additionalProperties':False}}},['routes'])
 ]
+
+
+STRATEGIES={
+    'balanced':'综合性价比',
+    'hsr_sleeper':'高铁＋卧铺',
+    'classic_daynight':'纯普速·昼座夜卧'
+}
+def strategy_metrics(legs,p):
+    high_seated=[]; sleepers=[]; classic_seat=0; day_hsr=0; day_hard=0; day_bed=0; night_bed=0
+    for l in legs:
+        hours=(l.arr-l.dep).total_seconds()/3600
+        night=night_minutes(l.dep,l.arr,p['sleep_start'],p['sleep_end'])/60
+        day=max(0,hours-night)
+        high=l.train[0] in 'GDC'
+        if high and l.seat in ('second_class','first_class'):
+            high_seated.append(l);day_hsr+=day
+        if l.seat in BEDS:
+            sleepers.append(l);night_bed+=night;day_bed+=day
+        if not high and l.seat=='hard_seat':
+            classic_seat+=hours;day_hard+=day
+    return {'day_hsr_hours':round(day_hsr,2),'day_hard_seat_hours':round(day_hard,2),
+            'day_bed_hours':round(day_bed,2),'night_bed_hours':round(night_bed,2),
+            'high_speed_sleeper_transfer':any(x.identity!=y.identity for x in high_seated for y in sleepers),
+            'pure_classic':all(l.train[0] not in 'GDC' for l in legs),
+            'classic_seat_hours':round(classic_seat,2),
+            'classic_seats_only':all(l.seat in BEDS or l.seat=='hard_seat' for l in legs)}
+
+def strategy_check(legs,p,result):
+    mode=p.get('priority','balanced')
+    m=strategy_metrics(legs,p)
+    if mode=='hsr_sleeper':
+        if not m['high_speed_sleeper_transfer'] or m['night_bed_hours']<=0:
+            raise ValueError('高铁＋卧铺模式需要不同列车之间的高铁坐席与实际覆盖夜间的卧铺接续')
+    elif mode=='classic_daynight':
+        if not m['pure_classic'] or not m['classic_seats_only']:
+            raise ValueError('纯普速模式只允许普速硬座和卧铺')
+        # Day-only and night-only journeys do not need a redundant seat switch.
+        if result['night_hours']>0.25 and m['night_bed_hours']<=0:
+            raise ValueError('昼座夜卧模式夜间须有实际卧铺覆盖')
+        if result['hours']-result['night_hours']>0.25 and m['day_hard_seat_hours']<=0:
+            raise ValueError('昼座夜卧模式白天须有实际硬座区间')
+    return m
 
 class Search:
     def __init__(self,provider,a,b,d,p,live,rail_call,budget=16):
@@ -89,6 +131,8 @@ class Search:
         if not self.p['mixed'] and len({x.train[0] in 'GDC' for x in legs})>1: raise ValueError('不允许高普混搭')
         result=evaluate(legs,self.p)
         if result is None: raise ValueError('超出预算、最长耗时或卧铺硬性约束')
+        result['strategy']=self.p.get('priority','balanced')
+        result['strategy_metrics']=strategy_check(legs,self.p,result)
         result.pop('score',None)
         result['connections']=[]
         for x,y in zip(legs,legs[1:]):
@@ -101,6 +145,7 @@ class Search:
         # Only search the segments the model has chosen to query.
         starts=[]; by_station=defaultdict(list)
         for lid,(leg,qa,qb) in self.legs.items():
+            if self.p.get('priority')=='classic_daynight' and (leg.train[0] in 'GDC' or leg.seat not in BEDS|{'hard_seat'}):continue
             by_station[leg.origin].append((leg.dep,lid))
             if (leg.origin==self.a or qa==self.a) and leg.dep.date().isoformat()==self.d:
                 starts.append((lid,))
@@ -115,9 +160,15 @@ class Search:
                 dur=(ls[-1].arr-ls[0].dep).total_seconds()/60
                 from planner import night_minutes,BEDS
                 bed=sum(night_minutes(l.dep,l.arr,self.p['sleep_start'],self.p['sleep_end']) for l in ls if l.seat in BEDS)
-                return fare,dur,-bed,ls[-1].arr
+                m=strategy_metrics(ls,self.p)
+                mode=self.p.get('priority','balanced')
+                # Preserve strategy-relevant partial paths without imposing a monetary score.
+                if mode=='hsr_sleeper': extra=(-int(m['high_speed_sleeper_transfer']),-m['day_hsr_hours'])
+                elif mode=='classic_daynight': extra=(-m['day_hard_seat_hours'],-m['night_bed_hours'])
+                else: extra=()
+                return (fare,dur,-bed,ls[-1].arr)+extra
             metrics={ids:measures(ids) for ids in paths}
-            orders=[sorted(paths,key=lambda x:(metrics[x][i],metrics[x][0])) for i in range(4)]
+            orders=[sorted(paths,key=lambda x:(metrics[x][i],metrics[x][0])) for i in range(len(next(iter(metrics.values()))))]
             out=[]; used=set()
             for j in range(max(len(q) for q in orders)):
                 for q in orders:
@@ -165,6 +216,10 @@ class Search:
         criteria=[lambda r:(r['fare'],r['hours']),lambda r:(r['hours'],r['fare']),
                   lambda r:(r['night_hours']-r['bed_hours'],-r['bed_hours'],r['fare']),
                   lambda r:(r['transfers'],r['seat_switches'],r['fare'])]
+        if self.p.get('priority')=='hsr_sleeper':
+            criteria.insert(0,lambda r:(r['night_hours']-r['bed_hours'],r['fare'],r['hours']))
+        elif self.p.get('priority')=='classic_daynight':
+            criteria.insert(0,lambda r:(r['night_hours']-r['bed_hours'],r['strategy_metrics']['day_bed_hours'],r['fare']))
         added=set()
         def add(item):
             if item[0] not in added and len(chosen)<limit: added.add(item[0]); chosen.append(item)
@@ -202,7 +257,9 @@ class Search:
             stops=[(n,t) for n,t in stops if t<end]
             if args.get('station'):stops=[(n,t) for n,t in stops if n==args['station']]
             if not stops: raise ValueError('没有可核验的中间换席站')
-            targets=[dt(d,self.p['sleep_start'])+timedelta(days=i) for i in range(5)]
+            boundary=args.get('boundary','sleep_start')
+            if boundary not in ('sleep_start','sleep_end'):raise ValueError('换席时刻类型无效')
+            targets=[dt(d,self.p[boundary])+timedelta(days=i) for i in range(5)]
             targets=[t for t in targets if dt(d,row['start_time'])<t<end]
             n,t=min(stops,key=lambda st:min((abs((st[1]-x).total_seconds()) for x in targets),default=abs((st[1]-(dt(d,row['start_time'])+(end-dt(d,row['start_time']))/2)).total_seconds())))
             self.trace.append({'action':'经停换席核验','train':row.get('train_code'),'from':origin,'to':n,'date':t.date().isoformat(),'count':len(stops)})
