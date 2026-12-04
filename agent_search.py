@@ -140,7 +140,7 @@ class Search:
             result['connections'].append({'station':x.dest,'arrival':x.arr.isoformat(timespec='minutes'),'departure':y.dep.isoformat(timespec='minutes'),'minutes':int((y.dep-x.arr).total_seconds()/60),'same_train':same,'from_seat':SEATS[x.seat][0],'to_seat':SEATS[y.seat][0]})
         return result
 
-    def join_known(self,limit=18):
+    def join_known(self,limit=18,ranked=False):
         # Time-aware graph joining is arithmetic, not a fixed recommendation score.
         # Only search the segments the model has chosen to query.
         starts=[]; by_station=defaultdict(list)
@@ -178,7 +178,7 @@ class Search:
             return out
         frontier=retain(starts,900)
         for depth in range(6):
-            nxt=[]
+            nxt=[]; depth_examined=0
             for ids in frontier:
                 last,_,qb=self.legs[ids[-1]]
                 if last.dest==self.b or qb==self.b:
@@ -196,8 +196,8 @@ class Search:
                 first=self.legs[ids[0]][0]
                 paid=sum(self.legs[i][0].fare for i in ids)
                 for _,lid in items[lo:hi]:
-                    if explored>=40000: break
-                    explored+=1
+                    if depth_examined>=40000: break
+                    explored+=1; depth_examined+=1
                     leg=self.legs[lid][0]
                     if lid in ids or leg.dest in visited or paid+leg.fare>self.p['budget'] or (leg.arr-first.dep).total_seconds()>self.p['max_hours']*3600:continue
                     same=last.identity==leg.identity and not last.identity.endswith('@')
@@ -205,7 +205,7 @@ class Search:
                     if same and (not self.p['split'] or gap>60):continue
                     if not same and (not self.p['transfer'] or gap<self.p['min_transfer']):continue
                     nxt.append(ids+(lid,))
-                if explored>=40000: break
+                if depth_examined>=40000: break
             if not nxt:break
             frontier=retain(nxt,900)
         # Give each route family and independent dimension a chance.
@@ -220,6 +220,28 @@ class Search:
             criteria.insert(0,lambda r:(r['night_hours']-r['bed_hours'],r['fare'],r['hours']))
         elif self.p.get('priority')=='classic_daynight':
             criteria.insert(0,lambda r:(r['night_hours']-r['bed_hours'],r['strategy_metrics']['day_bed_hours'],r['fare']))
+        if ranked:
+            mode=self.p.get('priority','balanced')
+            def rank(r):
+                m=r['strategy_metrics'];gap=max(0,r['night_hours']-r['bed_hours'])
+                base=r['fare']+self.p['hour_value']*r['hours']
+                if mode=='hsr_sleeper': return (gap,base,r['transfers'])
+                if mode=='classic_daynight': return (gap,r['fare']+self.p['hour_value']*r['hours']+self.p['sleep_penalty']*m['day_bed_hours'],r['transfers'])
+                return (base,r['fare'],r['hours'],r['transfers'])
+            # Preserve Pareto frontier for price and duration, as well as distinct strategies.
+            ordered=sorted(complete,key=lambda x:rank(x[1]))
+            pareto=[]; fastest=float('inf')
+            for item in sorted(complete,key=lambda x:(x[1]['fare'],x[1]['hours'])):
+                if item[1]['hours']<fastest:
+                    pareto.append(item);fastest=item[1]['hours']
+            for ids,r in ordered:r['algorithm_rank']=round(r['fare']+self.p['hour_value']*r['hours'],2)
+            selected=[];signatures=set()
+            for item in ordered:
+                sig=tuple((l['identity'],l['origin'],l['dest'],l['seat']) for l in item[1]['legs'])
+                if sig not in signatures:
+                    selected.append(item);signatures.add(sig)
+                if len(selected)>=limit:break
+            return {'routes':[{'legs':list(ids),'route':r} for ids,r in selected], 'pareto':[r for _,r in pareto[:30]],'complete_count':len(complete),'connections_examined':explored,'bounded':True}
         added=set()
         def add(item):
             if item[0] not in added and len(chosen)<limit: added.add(item[0]); chosen.append(item)
