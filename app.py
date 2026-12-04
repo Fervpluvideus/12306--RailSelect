@@ -53,12 +53,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.cloud_access(): return
         path=urlsplit(self.path).path.rstrip('/') or '/'
-        if path not in ('/direct','/plan','/interpret','/agent'): return self.send({'error':'不存在'},404)
+        if path not in ('/direct','/plan','/interpret','/agent','/match'): return self.send({'error':'不存在'},404)
         try:
             origin=self.headers.get('Origin')
             allowed=os.environ.get('RENDER_EXTERNAL_URL','').rstrip('/') if CLOUD else 'http://127.0.0.1:8765'
             if origin and origin.rstrip('/')!=allowed: raise ValueError('拒绝跨站请求')
-            if path in ('/interpret','/agent') and not allow_request('ai'): return self.send({'error':'AI 服务繁忙，请稍后重试'},429)
+            if path in ('/interpret','/agent','/match') and not allow_request('ai'): return self.send({'error':'AI 服务繁忙，请稍后重试'},429)
             n=int(self.headers['Content-Length']);
             if not 0<n<=20000: raise ValueError('请求大小不合法')
             data=json.loads(self.rfile.read(n))
@@ -102,7 +102,11 @@ class Handler(BaseHTTPRequestHandler):
                 preferences(extracted)
                 if 'date' in extracted: date.fromisoformat(extracted['date'])
                 return self.send(extracted)
+            if path=='/match':
+                from ai import match_candidates, model_config
+                model_config(data.get('api_key',''),data.get('model','deepseek-flash'))
             p=DEFAULT.copy() if path=='/direct' else preferences(data)
+            p['ai_match']=path=='/match'
             a,b,d=[str(data[k]).strip() for k in ('from','to','date')]; date.fromisoformat(d)
             if not a or not b or a==b or max(len(a),len(b))>40: raise ValueError('请输入不同的有效车站名')
             live=data.get('live') is True
@@ -122,6 +126,7 @@ class Handler(BaseHTTPRequestHandler):
                 result['live']=live; result['elapsed_seconds']=round(monotonic()-started,2)
                 return self.send(result)
             deep=data.get('search_depth')=='deep'
+            if path=='/match': p['offline']=False
             if live and not deep:
                 p.update(train_limit=1,split_limit=1,transfer_limit=2,offline=False)
             if live and CLOUD: p['offline']=False
@@ -130,7 +135,29 @@ class Handler(BaseHTTPRequestHandler):
                 try: result=plan(Live(deep=deep),a,b,d,p)
                 finally: LIVE_LOCK.release()
             else: result=plan(Demo(),a,b,d,p)
-            result['live']=live; result['elapsed_seconds']=round(monotonic()-started,1)
+            result['live']=live
+            if path=='/match':
+                result.pop('winners',None)
+                result['candidate_count']=len(result['results'])
+                result['match_status']='no_candidates'
+                if result['results']:
+                    priority=data.get('priority','balanced')
+                    if priority not in ('balanced','cheap','sleep','fast','few_changes'): priority='balanced'
+                    prefs={k:p[k] for k in ('budget','max_hours','sleep_start','sleep_end','require_bed','min_transfer','max_wait','split','transfer','mixed')}
+                    prefs.update(priority=priority,from_station=a,to_station=b,date=d)
+                    if not AI_LOCK.acquire(blocking=False):
+                        result['match_status']='failed'
+                        result['match_error']='AI 服务繁忙，以下仅为候选，尚未完成 AI 匹配'
+                    else:
+                        try:
+                            scope={'generated_count':result['total'],'sent_count':len(result['results']),'partial':result['partial'],'warnings':result['warnings']}
+                            result.update(match_candidates(result['results'],prefs,data.get('api_key',''),data.get('model','deepseek-flash'),live,scope))
+                            result['match_status']='matched'
+                        except (RuntimeError,ValueError) as e:
+                            result['match_status']='failed'
+                            result['match_error']=str(e)[:250]
+                        finally: AI_LOCK.release()
+            result['elapsed_seconds']=round(monotonic()-started,1)
             self.send(result)
         except Exception as e:
             # Never include raw provider errors or a credential in responses/logs.
