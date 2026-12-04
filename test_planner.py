@@ -122,4 +122,58 @@ class TestPlanner(unittest.TestCase):
         rows=plan(Demo(),'甲站','丁站','2026-12-05',DEFAULT.copy())['results']
         with patch('ai.model_request',return_value={'choices':[{'message':{'content':'{"matches":[{"id":"9999","reason":"bad"}]}'}}]}):
             with self.assertRaises(RuntimeError): match_candidates(rows,{},'sk-test-user-a',live=False)
+    def test_autonomous_search_starts_with_ai_and_explores_new_hub(self):
+        from unittest.mock import patch
+        from agent_search import run_search
+        provider=Demo()
+        # No useful direct train; mock model must choose both legs on its own.
+        def tc(name,args,ident):
+            return {'id':ident,'type':'function','function':{'name':name,'arguments':json.dumps(args,ensure_ascii=False)}}
+        rounds=[]
+        def respond(req,timeout):
+            payload=json.loads(req.data); messages=payload['messages']
+            i=len(rounds); rounds.append(i)
+            self.assertEqual(payload['thinking']['type'],'enabled')
+            if i==0:
+                self.assertEqual(provider.count,0)
+                calls=[tc('query_intervals',{'intervals':[{'from':'甲站','to':'丁站','date':'2026-12-05'}]},'a')]
+            elif i==1:
+                self.assertEqual(messages[2]['reasoning_content'],'mock')
+                calls=[tc('query_intervals',{'intervals':[{'from':'甲站','to':'乙站','date':'2026-12-05'},{'from':'乙站','to':'丁站','date':'2026-12-05'}]},'b')]
+            elif i==2:
+                data=json.loads(messages[-1]['content'])['intervals']
+                first=next(t for t in data[0]['trains'] if t['train']=='K001')['tickets'][0]['id']
+                second=next(t for t in data[1]['trains'] if t['train']=='K001')['tickets'][0]['id']
+                calls=[tc('recommend_routes',{'routes':[{'legs':[first,second],'label':'昼座夜卧','reason':'模型自主查询组合'},{'legs':['L99999'],'label':'假','reason':'拒绝'}]},'c')]
+            else:
+                result=json.loads(messages[-1]['content'])
+                self.assertEqual(len(result['accepted']),1)
+                self.assertEqual(len(result['rejected']),1)
+                return {'choices':[{'message':{'content':'已完成搜索','reasoning_content':'mock'}}]}
+            return {'choices':[{'message':{'content':None,'reasoning_content':'mock','tool_calls':calls}}]}
+        with patch('agent_search.model_request',side_effect=respond),patch('planner.plan',side_effect=AssertionError('不得调用固定候选规划器')):
+            result=run_search(provider,'甲站','丁站','2026-12-05',DEFAULT.copy(),'sk-test-a','deepseek-flash',False,lambda fn,*args:fn(*args),True)
+        self.assertEqual(result['match_status'],'matched')
+        self.assertEqual(result['matches'][0]['route']['fare'],255)
+        self.assertEqual(result['queries'],3)
+        self.assertEqual(result['model_rounds'],4)
+    def test_autonomous_search_rejects_broken_connections(self):
+        from agent_search import Search
+        provider=Demo()
+        search=Search(provider,'甲站','丁站','2026-12-05',DEFAULT.copy(),False,lambda fn,*args:fn(*args))
+        a=search.query_interval({'from':'甲站','to':'乙站','date':'2026-12-05'})
+        b=search.query_interval({'from':'乙站','to':'丁站','date':'2026-12-05'})
+        first=next(t for t in a['trains'] if t['train']=='K001')['tickets'][0]['id']
+        second=next(t for t in b['trains'] if t['train']=='Z003')['tickets'][0]['id']
+        with self.assertRaises(ValueError): search.verify([first,second])
+        with self.assertRaises(ValueError): search.verify([first])
+    def test_adaptive_query_survives_first_failure(self):
+        from unittest.mock import patch
+        LIVE_CACHE.clear()
+        provider=Live(adaptive=True)
+        with patch('planner.Path.is_file',return_value=True),patch('planner.subprocess.run',side_effect=[subprocess.TimeoutExpired('client',8),subprocess.CompletedProcess([],0,'{"rows":[{"train_code":"TEST"}]}','')]):
+            self.assertEqual(provider.tickets('甲','乙','2026-12-05'),[])
+            self.assertFalse(provider.stopped)
+            self.assertEqual(provider.tickets('丙','丁','2026-12-05'),[{'train_code':'TEST'}])
+        LIVE_CACHE.clear()
 if __name__=='__main__': unittest.main()
