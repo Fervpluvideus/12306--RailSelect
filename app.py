@@ -41,7 +41,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.cloud_access(): return
         path=urlsplit(self.path).path.rstrip('/') or '/'
-        if path not in ('/plan','/interpret'): return self.send({'error':'不存在'},404)
+        if path not in ('/direct','/plan','/interpret'): return self.send({'error':'不存在'},404)
         try:
             origin=self.headers.get('Origin')
             allowed=os.environ.get('RENDER_EXTERNAL_URL','').rstrip('/') if CLOUD else 'http://127.0.0.1:8765'
@@ -56,7 +56,7 @@ class Handler(BaseHTTPRequestHandler):
                 preferences(extracted)
                 if 'date' in extracted: date.fromisoformat(extracted['date'])
                 return self.send(extracted)
-            p=preferences(data)
+            p=DEFAULT.copy() if path=='/direct' else preferences(data)
             a,b,d=[str(data[k]).strip() for k in ('from','to','date')]; date.fromisoformat(d)
             if not a or not b or a==b or max(len(a),len(b))>40: raise ValueError('请输入不同的有效车站名')
             live=data.get('live') is True
@@ -66,6 +66,14 @@ class Handler(BaseHTTPRequestHandler):
                 if not today<=date.fromisoformat(d)<=today+timedelta(days=14): raise ValueError('实时查询限定未来15天（含今日），具体起售时间以12306为准')
             else: a,b='甲站','丁站'; p['offline']=False
             started=monotonic()
+            if path=='/direct':
+                if live:
+                    if not LIVE_LOCK.acquire(blocking=False): return self.send({'error':'正在进行另一轮实时查询，请稍后重试'},429)
+                    try: result=direct_trains(Live(),a,b,d)
+                    finally: LIVE_LOCK.release()
+                else: result=direct_trains(Demo(),a,b,d)
+                result['live']=live; result['elapsed_seconds']=round(monotonic()-started,2)
+                return self.send(result)
             deep=data.get('search_depth')=='deep'
             if live and not deep:
                 p.update(train_limit=1,split_limit=1,transfer_limit=2,offline=False)
