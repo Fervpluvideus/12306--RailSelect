@@ -6,3 +6,7 @@ if not target.exists(): subprocess.run(['git','clone','https://github.com/tensor
 subprocess.run([sys.executable,'-m','pip','install','requests'],check=True)
 subprocess.run(['git','-C',str(target),'rev-parse','HEAD'],check=True)
 print('安装完成。执行 python app.py，默认模拟模式。')
+
+# Optional timetable index; build continues if public release is unavailable.
+from timetable import fetch
+fetch()
