@@ -1,5 +1,7 @@
 """Optional OpenAI-compatible preference extraction. No ticket data or credentials in prompt."""
-import os,json,urllib.request
+import os,json,urllib.request,urllib.error
+from urllib.parse import urlsplit
+from time import monotonic
 from datetime import datetime,timezone,timedelta
 ALLOWED={'from','to','date','budget','max_hours','sleep_start','sleep_end','hour_value','sleep_penalty','min_transfer','max_wait','hubs','require_bed','split','transfer','mixed'}
 def interpret(text):
@@ -17,3 +19,89 @@ def interpret(text):
     obj=json.loads(s)
     if not isinstance(obj,dict): raise ValueError('模型未返回对象')
     return {k:v for k,v in obj.items() if k in ALLOWED and isinstance(v,(str,int,float,bool))}
+
+def model_config():
+    base=os.getenv('RAIL_AI_BASE','').rstrip('/')
+    key=os.getenv('RAIL_AI_KEY','')
+    model=os.getenv('RAIL_AI_MODEL','')
+    if not base or not model: raise ValueError('尚未配置 DeepSeek API 地址和模型名称')
+    u=urlsplit(base)
+    cloud=os.getenv('RAIL_CLOUD')=='1' or os.getenv('RENDER')=='true'
+    local=u.hostname in ('localhost','127.0.0.1','::1')
+    if u.username or u.password or u.query or u.fragment: raise ValueError('API 地址格式错误')
+    if cloud and local: raise ValueError('Render 无法连接个人电脑的 localhost，请使用安全的远程 HTTPS API')
+    if u.scheme!='https' and not (not cloud and local and u.scheme=='http'): raise ValueError('仅本机 API 可使用 HTTP，远程 API 必须 HTTPS')
+    if not local and not key: raise ValueError('远程模型 API 需要密钥')
+    return base,key,model
+
+PROPS={
+    'from':{'type':'string','description':'准确的出发铁路车站名称'},
+    'to':{'type':'string','description':'准确的到达铁路车站名称'},
+    'date':{'type':'string','description':'中国当地乘车日期 YYYY-MM-DD'},
+}
+PREFS={
+    'budget':{'type':'number'},'max_hours':{'type':'number'},
+    'sleep_start':{'type':'string'},'sleep_end':{'type':'string'},
+    'hour_value':{'type':'number'},'sleep_penalty':{'type':'number'},
+    'min_transfer':{'type':'number'},'max_wait':{'type':'number'},
+    'hubs':{'type':'string','description':'最多三个额外中转站，英文逗号分隔'},
+    'require_bed':{'type':'boolean'},'split':{'type':'boolean'},
+    'transfer':{'type':'boolean'},'mixed':{'type':'boolean'}
+}
+def tool(name,description,props):
+    return {'type':'function','function':{'name':name,'description':description,
+        'parameters':{'type':'object','properties':props,'required':['from','to','date'],'additionalProperties':False}}}
+TOOLS=[tool('query_direct','查询该日期两站之间全部直达车次和余票，普通查询只需调用一次。',PROPS),
+       tool('plan_routes','实时核验同车分段、同站换乘、昼座夜卧、高普混搭及综合排序。仅在用户需要复杂规划时调用，范围有限。',{**PROPS,**PREFS})]
+
+def ask_agent(text,dispatch,live=True):
+    if not text.strip() or len(text)>1500: raise ValueError('请输入 1–1500 字出行要求')
+    base,key,model=model_config()
+    today=datetime.now(timezone(timedelta(hours=8))).date().isoformat()
+    system=f'你是铁路出行助手。北京时间今天 {today}。必须通过工具查询实时车次、余票及票价，不能凭记忆生成。普通A到B查询仅调用 query_direct，复杂方案调用 plan_routes。明确区分未知票价、售罄、查询失败、模拟数据与真实余票。不得假设未查询的方案可购，不得声称已下单。若缺出发站、到达站或日期，直接询问。搜索预算有限。工具返回的方案编号及字段是唯一可核验的结果。'
+    if not live: system+=' 当前为模拟模式，必须明确说明所有数据均为虚构。'
+    messages=[{'role':'system','content':system},{'role':'user','content':text}]
+    evidence=[]; calls=0; deadline=monotonic()+85
+    for _ in range(4):
+        remaining=deadline-monotonic()
+        if remaining<2: break
+        payload={'model':model,'messages':messages,'tools':TOOLS,'tool_choice':'auto','max_tokens':1600}
+        if base.startswith('https://api.deepseek.com'): payload['thinking']={'type':'disabled'}
+        headers={'Content-Type':'application/json'}
+        if key: headers['Authorization']='Bearer '+key
+        request=urllib.request.Request(base+'/chat/completions',json.dumps(payload,ensure_ascii=False).encode(),headers)
+        try:
+            with urllib.request.urlopen(request,timeout=min(30,remaining)) as res: data=json.load(res)
+            m=data['choices'][0]['message']
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f'模型接口返回 HTTP {e.code}，请检查 API 地址、模型名称和额度') from None
+        except (urllib.error.URLError,TimeoutError) as e:
+            if evidence: break
+            raise RuntimeError('模型连接超时或不可达，请检查 API 服务') from None
+        tool_calls=m.get('tool_calls') or []
+        if not tool_calls:
+            return {'answer':m.get('content') or '模型未返回文字。','evidence':evidence,'live':live,'tool_count':calls}
+        assistant={'role':'assistant','content':m.get('content'),'tool_calls':tool_calls}
+        if m.get('reasoning_content') is not None: assistant['reasoning_content']=m['reasoning_content']
+        messages.append(assistant)
+        for tc in tool_calls:
+            name=tc.get('function',{}).get('name')
+            result={'error':'已达到工具调用上限'}
+            if calls<2 and monotonic()<deadline-2:
+                calls+=1
+                try:
+                    args=json.loads(tc['function']['arguments'])
+                    if not isinstance(args,dict) or name not in ('query_direct','plan_routes'): raise ValueError('无效工具参数')
+                    result=dispatch(name,args)
+                    evidence.append({'tool':name,'result':result})
+                except Exception as e:
+                    result={'error':str(e)[:200]}
+                    evidence.append({'tool':name,'result':result})
+            # Keep model context bounded; full results remain in evidence shown to the user.
+            compact=dict(result)
+            if 'trains' in compact:
+                compact['trains']=compact['trains'][:100]
+                compact['returned_count']=len(result['trains'])
+            if 'results' in compact: compact['results']=compact['results'][:10]
+            messages.append({'role':'tool','tool_call_id':tc['id'],'content':json.dumps(compact,ensure_ascii=False)})
+    return {'answer':'已返回工具查询结果；模型未在本轮预算内完成进一步分析。请以真实查询结果为准。','evidence':evidence,'live':live,'tool_count':calls}
