@@ -229,3 +229,33 @@ def plan(provider,a,b,d,p):
     return {'results':results[:30],'winners':winners,'queries':provider.count,'cache_hits':getattr(provider,'hits',0),'partial':getattr(provider,'stopped',False),'warnings':list(dict.fromkeys(provider.warnings)),'total':len(results)}
 
 DEFAULT={'sleep_start':'23:00','sleep_end':'07:00','budget':1000,'max_hours':48,'hour_value':15,'sleep_penalty':80,'require_bed':False,'min_transfer':30,'max_wait':6,'split':True,'transfer':True,'mixed':True,'hubs':[],'offline':False,'train_limit':3,'split_limit':2,'transfer_limit':4,'offline_limit':3}
+
+# Ordinary timetable / inventory query: no route search, no budget or seat filtering.
+DIRECT_SEATS={
+    'second_class':('二等座','O'),'first_class':('一等座','M'),
+    'business':('商务座','A9'),'hard_seat':('硬座','1'),
+    'hard_sleeper':('硬卧','3'),'soft_sleeper':('软卧','4'),
+    'dynamic_sleeper':('动卧','F'),'soft_seat':('软座','2'),
+    'no_seat':('无座','WZ'),'premium_first_class':('优选一等座','D'),
+    'special_class':('特等座','P'),'deluxe_soft_sleeper':('高级软卧','6'),
+    'second_class_compartment':('二等包座','S'),'other':('其他','H')
+}
+
+def direct_trains(provider,a,b,d):
+    rows=provider.tickets(a,b,d)
+    if not rows and getattr(provider,'failures',0):
+        raise RuntimeError('12306接口未成功返回数据，请稍后重试。'+'；'.join(provider.warnings))
+    out=[]
+    for row in rows:
+        seats=[]
+        for field,(label,key) in DIRECT_SEATS.items():
+            value=row.get(field)
+            if value in (None,'','--','***'): continue
+            fare=price((row.get('ticket_price') or {}).get(key))
+            seats.append({'name':label,'availability':str(value),'fare':fare})
+        out.append({'train':str(row.get('train_code') or ''),'origin':str(row.get('from_station') or ''),
+                    'dest':str(row.get('to_station') or ''),'departure':str(row.get('start_time') or ''),
+                    'arrival':str(row.get('arrive_time') or ''),'duration':str(row.get('duration') or ''),
+                    'can_buy':row.get('can_web_buy')=='Y','seats':seats})
+    return {'trains':sorted(out,key=lambda x:x['departure']),'queries':provider.count,
+            'cache_hits':getattr(provider,'hits',0),'warnings':provider.warnings}
