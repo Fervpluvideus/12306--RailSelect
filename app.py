@@ -32,22 +32,24 @@ class Handler(BaseHTTPRequestHandler):
         if hmac.compare_digest(self.headers.get('Authorization',''),expected): return True
         self.send_response(401); self.send_header('WWW-Authenticate','Basic realm="RailSelect"'); self.send_header('Content-Length','0'); self.end_headers(); return False
     def do_GET(self):
-        if self.path=='/health': return self.send({'ok':True})
+        path=urlsplit(self.path).path.rstrip('/') or '/'
+        if path=='/health': return self.send({'ok':True})
         if not self.cloud_access(): return
-        if self.path=='/': self.send((ROOT/'index.html').read_bytes(),content='text/html; charset=utf-8')
+        if path in ('/', '/index.html'): self.send((ROOT/'index.html').read_bytes(),content='text/html; charset=utf-8')
         else: self.send({'error':'不存在'},404)
     def do_POST(self):
         if not self.cloud_access(): return
-        if self.path not in ('/plan','/interpret'): return self.send({'error':'不存在'},404)
+        path=urlsplit(self.path).path.rstrip('/') or '/'
+        if path not in ('/plan','/interpret'): return self.send({'error':'不存在'},404)
         try:
             origin=self.headers.get('Origin')
             allowed=os.environ.get('RENDER_EXTERNAL_URL','').rstrip('/') if CLOUD else 'http://127.0.0.1:8765'
             if origin and origin.rstrip('/')!=allowed: raise ValueError('拒绝跨站请求')
-            if CLOUD and self.path=='/interpret' and not ACCESS: raise ValueError('公网 AI 需先设置访问密码')
+            if CLOUD and path=='/interpret' and not ACCESS: raise ValueError('公网 AI 需先设置访问密码')
             n=int(self.headers['Content-Length']);
             if not 0<n<=20000: raise ValueError('请求大小不合法')
             data=json.loads(self.rfile.read(n))
-            if self.path=='/interpret':
+            if path=='/interpret':
                 from ai import interpret
                 extracted=interpret(str(data.get('text','')))
                 preferences(extracted)
