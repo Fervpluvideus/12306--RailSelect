@@ -35,7 +35,7 @@ def start(provider,a,b,d,p,key,model,live,budget):
     prompt=SYSTEM+(' 当前为虚构模拟数据，只探索甲站、乙站、丁站。' if not live else '')
     s={'search':search,'key_hash':fingerprint(key),'model':model,'created':now,'touched':now,
        'lock':threading.Lock(),'prompt':prompt,'prefs':prefs,'messages':[],
-       'rounds':0,'errors':[],'done':False,'summary':'','nudges':0,'fallback':[],'joined':0}
+       'rounds':0,'errors':[],'done':False,'summary':'','nudges':0,'fallback':[],'joined':0,'model_failures':0}
     s['messages']=[{'role':'system','content':prompt},{'role':'user','content':json.dumps(prefs,ensure_ascii=False)}]
     with LOCK:
         clean()
@@ -60,7 +60,7 @@ def step(token,key,model,rail_call):
         if s['model']!=model or s['key_hash']!=fingerprint(key):raise ValueError('请使用启动任务时的同一模型和密钥')
         if not s['lock'].acquire(False):raise RuntimeError('该任务正在执行，请勿重复提交')
     try:
-        search=s['search'];s['touched']=monotonic();search.rail_call=rail_call
+        search=s['search'];s['touched']=monotonic();search.rail_call=rail_call if search.live else lambda fn,*args:fn(*args)
         if s['done']:return snapshot(token,s)
         if monotonic()-s['created']>MAX_AGE or s['rounds']>=max(15,search.budget):
             s['done']=True;s['errors'].append('达到任务时间或模型调用预算')
@@ -84,8 +84,11 @@ def step(token,key,model,rail_call):
             s['rounds']+=1
             msg=model_request(req,timeout=50)['choices'][0]['message']
         except (RuntimeError,ValueError,KeyError,IndexError,TypeError) as e:
-            s['errors'].append(str(e)[:200]);s['done']=True
+            s['errors'].append(str(e)[:200]);s['model_failures']+=1
+            if s['model_failures']>=3:s['done']=True
             return snapshot(token,s)
+        s['model_failures']=0
+        if hasattr(search.provider,'deadline'):search.provider.deadline=monotonic()+100
         tc=msg.get('tool_calls') or []
         assistant={'role':'assistant','content':msg.get('content') or '', 'reasoning_content':msg.get('reasoning_content') or ''}
         if tc:assistant['tool_calls']=tc
