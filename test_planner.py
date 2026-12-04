@@ -94,4 +94,32 @@ class TestPlanner(unittest.TestCase):
     def test_byok_reject_redirect(self):
         from ai import NoRedirect
         self.assertIsNone(NoRedirect().redirect_request(None,None,302,'redirect',{},'https://example.invalid'))
+    def test_ai_pool_preserves_route_families(self):
+        p={**DEFAULT,'ai_match':True}
+        result=plan(Demo(),'甲站','丁站','2026-12-05',p)
+        self.assertTrue(any(r['mixed'] for r in result['results']))
+        self.assertTrue(any(r['seat_switches'] for r in result['results']))
+        self.assertTrue(any(not r['transfers'] and not r['seat_switches'] for r in result['results']))
+        self.assertLessEqual(len(result['results']),80)
+    def test_ai_ranking_uses_only_verified_ids_not_score(self):
+        from unittest.mock import patch
+        from ai import match_candidates
+        rows=plan(Demo(),'甲站','丁站','2026-12-05',DEFAULT.copy())['results'][:3]
+        self.assertGreaterEqual(len(rows),2)
+        def respond(req,timeout):
+            payload=json.loads(req.data)
+            raw=json.loads(payload['messages'][1]['content'])
+            self.assertNotIn('score',raw['candidates']['1'])
+            self.assertEqual(payload['response_format'],{'type':'json_object'})
+            return {'choices':[{'message':{'content':json.dumps({'summary':'test','matches':[{'id':'2','label':'第二项优先','reason':'test'},{'id':'999','reason':'invalid'},{'id':'1','reason':'test'}]})}}]}
+        with patch('ai.model_request',side_effect=respond):
+            result=match_candidates(rows,{'priority':'balanced'},'sk-test-user-a',live=False)
+        self.assertEqual([m['id'] for m in result['matches']],['2','1'])
+        self.assertEqual(result['matches'][0]['route'],rows[1])
+    def test_ai_rank_invalid_does_not_fake_recommendation(self):
+        from unittest.mock import patch
+        from ai import match_candidates
+        rows=plan(Demo(),'甲站','丁站','2026-12-05',DEFAULT.copy())['results']
+        with patch('ai.model_request',return_value={'choices':[{'message':{'content':'{"matches":[{"id":"9999","reason":"bad"}]}'}}]}):
+            with self.assertRaises(RuntimeError): match_candidates(rows,{},'sk-test-user-a',live=False)
 if __name__=='__main__': unittest.main()
