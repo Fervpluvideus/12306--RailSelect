@@ -4,6 +4,12 @@ from datetime import datetime, date, timedelta, time
 from itertools import product
 import json, subprocess, sys, os, urllib.request, urllib.parse
 from pathlib import Path
+from time import monotonic
+from collections import OrderedDict
+
+# Shared short-lived cache; only public, read-only train data, no account credentials.
+LIVE_CACHE=OrderedDict()
+CACHE_LIMIT=180
 ROOT=Path(__file__).resolve().parent
 SEATS={'hard_seat':('硬座','1'),'hard_sleeper':('硬卧','3'),'soft_sleeper':('软卧','4'),'second_class':('二等座','O'),'first_class':('一等座','M')}
 BEDS={'hard_sleeper','soft_sleeper'}
@@ -46,22 +52,58 @@ def evaluate(legs,p):
     return {'legs':[l.data() for l in legs],'fare':round(total,2),'hours':round(duration/60,2),'night_hours':round(night/60,2),'bed_hours':round(sleep/60,2),'transfers':changes,'seat_switches':switches,'mixed':len(types)>1,'score':round(score,2)}
 
 class Live:
-    def __init__(self): self.cache={}; self.warnings=[]; self.count=0; self.limit=36
+    def __init__(self,deep=False):
+        self.cache={}; self.warnings=[]; self.count=0; self.hits=0
+        self.limit=24 if deep else 10
+        self.deadline=monotonic()+(55 if deep else 22)
+        self.failures=0; self.stopped=False
+    def exhausted(self):
+        if self.stopped: return True
+        if self.failures>=2 or self.count>=self.limit or monotonic()>=self.deadline-1:
+            self.stopped=True
+            self.warnings.append('已达到本轮搜索时间、请求次数或连续失败上限；仅展示已核验方案，不代表全网最优。可使用深度搜索扩大范围。')
+        return self.stopped
     def call(self,cmd,*args):
         key=(cmd,*args)
         if key in self.cache: return self.cache[key]
-        if self.count>=self.limit: raise RuntimeError('本轮查询预算已用完，搜索非穷尽')
+        now=monotonic()
+        if key in LIVE_CACHE:
+            ts,rows=LIVE_CACHE[key]
+            if now-ts<(300 if cmd=='route' else 45):
+                self.hits+=1; self.cache[key]=rows; LIVE_CACHE.move_to_end(key); return rows
+            del LIVE_CACHE[key]
+        if self.exhausted(): return []
         client=Path(os.environ.get('TRAIN_ASSISTANT',str(ROOT/'vendor'/'12306-train-assistant'/'client.py'))).resolve()
         if not client.is_file(): raise RuntimeError('请先运行 setup.py 安装上游购票助手')
         self.count+=1
-        r=subprocess.run([sys.executable,str(client),'--json',cmd,*args],cwd=client.parent,capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=40)
-        if r.returncode: raise RuntimeError(f'{cmd} 查询失败（退出码 {r.returncode}）')
-        data=json.loads(r.stdout)
-        if not isinstance(data,dict) or not isinstance(data.get('rows'),list): raise RuntimeError('上游返回格式异常')
-        self.cache[key]=data['rows']; return data['rows']
+        try:
+            timeout=min(8,max(0.5,self.deadline-monotonic()))
+            r=subprocess.run([sys.executable,str(client),'--timeout','4','--json',cmd,*args],cwd=client.parent,capture_output=True,text=True,encoding='utf-8',errors='replace',timeout=timeout)
+            if r.returncode: raise RuntimeError(f'{cmd} 查询失败（退出码 {r.returncode}）')
+            data=json.loads(r.stdout)
+            if not isinstance(data,dict) or not isinstance(data.get('rows'),list): raise RuntimeError('上游返回格式异常')
+        except (subprocess.TimeoutExpired,ValueError,RuntimeError) as e:
+            self.failures+=1; self.cache[key]=[]
+            self.warnings.append(f'{cmd} 超时或失败；未核验区间不会作为可购方案。')
+            if self.count==1 and cmd=='left-ticket':
+                self.stopped=True
+                self.warnings.append('首次12306查询失败，已停止后续查询，避免重复等待。请稍后重试或使用官方12306。')
+            return []
+        self.failures=0
+        rows=data['rows']; self.cache[key]=rows
+        LIVE_CACHE[key]=(monotonic(),rows); LIVE_CACHE.move_to_end(key)
+        while len(LIVE_CACHE)>CACHE_LIMIT: LIVE_CACHE.popitem(last=False)
+        return rows
     def tickets(self,a,b,d): return self.call('left-ticket','--date',d,'--from',a,'--to',b)
     def stops(self,row,a,b,d): return self.call('route','--train-no',row['train_no'],'--date',d,'--from',a,'--to',b)
     def transfer(self,a,b,d): return self.call('transfer-ticket','--date',d,'--from',a,'--to',b)
+
+def exhausted(provider):
+    return getattr(provider,'exhausted',lambda:False)()
+
+def connection_days(arr, max_wait):
+    end=arr+timedelta(hours=max_wait)
+    return [arr.date().isoformat()]+([(arr.date()+timedelta(days=1)).isoformat()] if end.date()>arr.date() else [])
 
 def options(rows,d,code=None,identity=None):
     out=[]
@@ -115,7 +157,15 @@ def plan(provider,a,b,d,p):
     direct=safe(provider,provider.tickets,a,b,d); paths=[(l,) for l in options(direct,d)]
     # Same train: inspect limited services and choose stops nearest sleep transition.
     if p['split']:
-        for row in direct[:p['train_limit']]:
+        def split_priority(row):
+            # Prioritize sold-out and overnight trains rather than the earliest trains.
+            try:
+                dep=dt(d,row['start_time']); arr=dep+timedelta(minutes=mins(row['duration']))
+                night=night_minutes(dep,arr,p['sleep_start'],p['sleep_end'])
+            except Exception: night=0
+            return (any(avail(row.get(k)) for k in SEATS) and row.get('can_web_buy')=='Y',-night)
+        for row in sorted(direct,key=split_priority)[:p['train_limit']]:
+            if exhausted(provider): break
             if not row.get('start_train_date'): continue
             stops=safe(provider,provider.stops,row,a,b,d); names=[s.get('station_name') for s in stops]
             orig=row.get('from_station'); dest=row.get('to_station')
@@ -127,10 +177,11 @@ def plan(provider,a,b,d,p):
                 except Exception: return 1440
             # Select closest bedtime and wake time first, plus midpoint if budget permits.
             for st in sorted(mid,key=proximity)[:p['split_limit']]:
+                if exhausted(provider): break
                 m=st['station_name']; ident=row['train_no']+'@'+row['start_train_date']
                 first=options(safe(provider,provider.tickets,orig,m,d),d,row['train_code'],ident)
                 for x in first:
-                    md=x.arr.date().isoformat(); days=[md,(x.arr.date()+timedelta(days=1)).isoformat()]
+                    days=connection_days(x.arr,1)
                     for dd in days:
                         second=options(safe(provider,provider.tickets,m,dest,dd),dd,row['train_code'],ident)
                         paths.extend(combine([[x],second],p,True))
@@ -138,20 +189,22 @@ def plan(provider,a,b,d,p):
     if p['transfer']:
         rows=safe(provider,provider.transfer,a,b,d)
         for r in rows[:p['transfer_limit']]:
+            if exhausted(provider): break
             f,m,t=r.get('from_station'),r.get('middle_station'),r.get('to_station')
             if not all([f,m,t,r.get('first_leg_train_code'),r.get('second_leg_train_code')]): continue
             first=options(safe(provider,provider.tickets,f,m,d),d,r['first_leg_train_code'])
             for x in first:
-                for dd in [x.arr.date().isoformat(),(x.arr.date()+timedelta(days=1)).isoformat()]:
+                for dd in connection_days(x.arr,p['max_wait']):
                     second=options(safe(provider,provider.tickets,m,t,dd),dd,r['second_leg_train_code'])
                     paths.extend(combine([[x],second],p))
         # Extra user-selected hubs: enumerate both train classes, not just official recommendations.
         for m in p['hubs'][:3]:
+            if exhausted(provider): break
             first=options(safe(provider,provider.tickets,a,m,d),d)
-            for dd in sorted({x.arr.date().isoformat() for x in first} | {(x.arr.date()+timedelta(days=1)).isoformat() for x in first}):
+            for dd in sorted({dd for x in first for dd in connection_days(x.arr,p['max_wait'])}):
                 second=options(safe(provider,provider.tickets,m,b,dd),dd)
                 paths.extend(combine([first,second],p))
-    if p['offline']:
+    if p['offline'] and not exhausted(provider):
         candidates=safe(provider,offline_candidates,a,b,d,p)
         for r in candidates:
             groups=[]
@@ -173,6 +226,6 @@ def plan(provider,a,b,d,p):
     for label,fn,filterfn in [('综合优先',lambda x:x['score'],lambda x:True),('最低票价',lambda x:x['fare'],lambda x:True),('最快到达',lambda x:x['hours'],lambda x:True),('睡眠优先',lambda x:(x['night_hours']-x['bed_hours'],x['score']),lambda x:True),('高普混搭',lambda x:x['score'],lambda x:x['mixed']),('同车接续',lambda x:x['score'],lambda x:x['seat_switches']>0)]:
         subset=[r for r in results if filterfn(r)]
         if subset: winners[label]=min(subset,key=fn)
-    return {'results':results[:30],'winners':winners,'queries':provider.count,'warnings':list(dict.fromkeys(provider.warnings)),'total':len(results)}
+    return {'results':results[:30],'winners':winners,'queries':provider.count,'cache_hits':getattr(provider,'hits',0),'partial':getattr(provider,'stopped',False),'warnings':list(dict.fromkeys(provider.warnings)),'total':len(results)}
 
 DEFAULT={'sleep_start':'23:00','sleep_end':'07:00','budget':1000,'max_hours':48,'hour_value':15,'sleep_penalty':80,'require_bed':False,'min_transfer':30,'max_wait':6,'split':True,'transfer':True,'mixed':True,'hubs':[],'offline':False,'train_limit':3,'split_limit':2,'transfer_limit':4,'offline_limit':3}
