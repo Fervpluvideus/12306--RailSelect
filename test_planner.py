@@ -43,4 +43,22 @@ class TestPlanner(unittest.TestCase):
             self.assertEqual(provider.hits,1)
             self.assertEqual(run.call_count,1)
         LIVE_CACHE.clear()
+    def test_direct_all_trains_one_query(self):
+        provider=Demo()
+        result=direct_trains(provider,'甲站','丁站','2026-12-05')
+        self.assertEqual(result['queries'],1)
+        self.assertEqual(len(result['trains']),3)
+        self.assertIn('K002',[r['train'] for r in result['trains']])
+        self.assertNotIn('secret_str',str(result))
+    def test_direct_unknown_fare_and_sold_out(self):
+        class Stub:
+            count=1
+            warnings=[]
+            def tickets(self,*args):
+                return [{'train_code':'K999','can_web_buy':'N','hard_seat':'无','hard_sleeper':'有'}]
+        result=direct_trains(Stub(),'甲','乙','2026-12-05')
+        row=result['trains'][0]
+        self.assertFalse(row['can_buy'])
+        self.assertEqual(row['seats'][0]['availability'],'无')
+        self.assertIsNone(row['seats'][0]['fare'])
 if __name__=='__main__': unittest.main()
