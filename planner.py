@@ -52,14 +52,14 @@ def evaluate(legs,p):
     return {'legs':[l.data() for l in legs],'fare':round(total,2),'hours':round(duration/60,2),'night_hours':round(night/60,2),'bed_hours':round(sleep/60,2),'transfers':changes,'seat_switches':switches,'mixed':len(types)>1,'score':round(score,2)}
 
 class Live:
-    def __init__(self,deep=False):
+    def __init__(self,deep=False,adaptive=False):
         self.cache={}; self.warnings=[]; self.count=0; self.hits=0
         self.limit=24 if deep else 10
         self.deadline=monotonic()+(55 if deep else 22)
-        self.failures=0; self.stopped=False
+        self.failures=0; self.stopped=False; self.adaptive=adaptive
     def exhausted(self):
         if self.stopped: return True
-        if self.failures>=2 or self.count>=self.limit or monotonic()>=self.deadline-1:
+        if self.failures>=(4 if self.adaptive else 2) or self.count>=self.limit or monotonic()>=self.deadline-1:
             self.stopped=True
             self.warnings.append('已达到本轮搜索时间、请求次数或连续失败上限；仅展示已核验方案，不代表全网最优。可使用深度搜索扩大范围。')
         return self.stopped
@@ -85,7 +85,7 @@ class Live:
         except (subprocess.TimeoutExpired,ValueError,RuntimeError) as e:
             self.failures+=1; self.cache[key]=[]
             self.warnings.append(f'{cmd} 超时或失败；未核验区间不会作为可购方案。')
-            if self.count==1 and cmd=='left-ticket':
+            if not self.adaptive and self.count==1 and cmd=='left-ticket':
                 self.stopped=True
                 self.warnings.append('首次12306查询失败，已停止后续查询，避免重复等待。请稍后重试或使用官方12306。')
             return []
