@@ -125,7 +125,13 @@ class TestPlanner(unittest.TestCase):
     def test_autonomous_search_starts_with_ai_and_explores_new_hub(self):
         from unittest.mock import patch
         from agent_search import run_search
-        provider=Demo()
+        class NoDirect(Demo):
+            def tickets(self,a,b,d):
+                if (a,b)==('甲站','丁站'):
+                    self.count+=1
+                    return []
+                return super().tickets(a,b,d)
+        provider=NoDirect()
         # No useful direct train; mock model must choose both legs on its own.
         def tc(name,args,ident):
             return {'id':ident,'type':'function','function':{'name':name,'arguments':json.dumps(args,ensure_ascii=False)}}
