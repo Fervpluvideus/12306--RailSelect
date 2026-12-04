@@ -143,7 +143,17 @@ def combine(groups,p,same=False):
                     if is_same and gap>60: continue
                     if not is_same and gap<p['min_transfer']: continue
                 nxt.append(prefix+(b,))
-        partial=sorted(nxt,key=lambda ls:sum(l.fare for l in ls)+p['sleep_penalty']*sum(night_minutes(l.dep,l.arr,p['sleep_start'],p['sleep_end'])/60 for l in ls if l.seat not in BEDS))[:500]
+        if p.get('ai_match'):
+            # In AI mode do not prune by the monetary comfort formula.
+            # Bounded diversity across price, duration, sleep, and seat combination.
+            measured=[]
+            for ls in nxt:
+                r=evaluate(ls,p)
+                if r:
+                    r['_path']=ls; measured.append(r)
+            partial=[r['_path'] for r in diverse_candidates(measured,500)]
+        else:
+            partial=sorted(nxt,key=lambda ls:sum(l.fare for l in ls)+p['sleep_penalty']*sum(night_minutes(l.dep,l.arr,p['sleep_start'],p['sleep_end'])/60 for l in ls if l.seat not in BEDS))[:500]
         if not partial: break
     yield from partial
 
@@ -152,6 +162,43 @@ def offline_candidates(a,b,d,p):
     with urllib.request.urlopen(url,timeout=25) as f: data=json.load(f)
     if not isinstance(data.get('routes'),list): raise RuntimeError('离线规划器返回异常')
     return data['routes'][:p['offline_limit']]
+
+def diverse_candidates(rows,limit):
+    # Sample multiple independent criteria, never just the old weighted score.
+    if len(rows)<=limit: return list(rows)
+    def signature(r):
+        return ('mixed' if r['mixed'] else 'split' if r['seat_switches'] else 'transfer' if r['transfers'] else 'direct',
+                tuple(l['seat'] for l in r['legs']))
+    def departure(r): return r['legs'][0]['dep']
+    def arrival(r): return r['legs'][-1]['arr']
+    views=[lambda r:(r['fare'],r['hours']),lambda r:(r['hours'],r['fare']),
+           lambda r:(r['night_hours']-r['bed_hours'],-r['bed_hours'],r['fare']),
+           lambda r:(-r['bed_hours'],r['fare']),lambda r:(r['transfers'],r['seat_switches'],r['fare']),
+           lambda r:(arrival(r),r['fare']),lambda r:(departure(r),r['fare'])]
+    groups={}
+    for r in rows: groups.setdefault(signature(r),[]).append(r)
+    selected=[]; seen=set()
+    def add(r):
+        if id(r) not in seen and len(selected)<limit:
+            seen.add(id(r)); selected.append(r)
+    # Guarantee representation of route families before choosing more.
+    for family in ('direct','split','transfer','mixed'):
+        group=[r for r in rows if signature(r)[0]==family]
+        if group:
+            for fn in views[:5]: add(min(group,key=fn))
+    for fn in views:
+        for group in groups.values():
+            if len(selected)>=limit: break
+            add(min(group,key=fn))
+    queues=[iter(sorted(rows,key=fn)) for fn in views]
+    while len(selected)<limit and queues:
+        remaining=[]
+        for q in queues:
+            for r in q:
+                if id(r) not in seen:
+                    add(r); remaining.append(q); break
+        queues=remaining
+    return selected
 
 def plan(provider,a,b,d,p):
     direct=safe(provider,provider.tickets,a,b,d); paths=[(l,) for l in options(direct,d)]
@@ -226,7 +273,8 @@ def plan(provider,a,b,d,p):
     for label,fn,filterfn in [('综合优先',lambda x:x['score'],lambda x:True),('最低票价',lambda x:x['fare'],lambda x:True),('最快到达',lambda x:x['hours'],lambda x:True),('睡眠优先',lambda x:(x['night_hours']-x['bed_hours'],x['score']),lambda x:True),('高普混搭',lambda x:x['score'],lambda x:x['mixed']),('同车接续',lambda x:x['score'],lambda x:x['seat_switches']>0)]:
         subset=[r for r in results if filterfn(r)]
         if subset: winners[label]=min(subset,key=fn)
-    return {'results':results[:30],'winners':winners,'queries':provider.count,'cache_hits':getattr(provider,'hits',0),'partial':getattr(provider,'stopped',False),'warnings':list(dict.fromkeys(provider.warnings)),'total':len(results)}
+    pool=diverse_candidates(list(unique.values()),80) if p.get('ai_match') else results[:30]
+    return {'results':pool,'winners':winners,'queries':provider.count,'cache_hits':getattr(provider,'hits',0),'partial':getattr(provider,'stopped',False),'warnings':list(dict.fromkeys(provider.warnings)),'total':len(results)}
 
 DEFAULT={'sleep_start':'23:00','sleep_end':'07:00','budget':1000,'max_hours':48,'hour_value':15,'sleep_penalty':80,'require_bed':False,'min_transfer':30,'max_wait':6,'split':True,'transfer':True,'mixed':True,'hubs':[],'offline':False,'train_limit':3,'split_limit':2,'transfer_limit':4,'offline_limit':3}
 
