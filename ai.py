@@ -118,3 +118,51 @@ def ask_agent(text,dispatch,live=True,api_key='',model='deepseek-flash'):
             if 'results' in compact: compact['results']=compact['results'][:10]
             messages.append({'role':'tool','tool_call_id':tc['id'],'content':json.dumps(compact,ensure_ascii=False)})
     return {'answer':'已返回工具查询结果；模型未在本轮预算内完成进一步分析。请以真实查询结果为准。','evidence':evidence,'live':live,'tool_count':calls}
+
+
+def match_candidates(rows,prefs,api_key,model='deepseek-flash',live=True,scope=None):
+    # The model decides the ranking; the backend only supplies verified facts.
+    base,key,model=model_config(api_key,model)
+    if not rows: return {'matches':[],'summary':'没有已核验且符合硬性条件的候选方案。'}
+    candidates={}
+    for i,r in enumerate(rows,1):
+        candidates[str(i)]={
+            'fare':r['fare'],'hours':r['hours'],'night_hours':r['night_hours'],
+            'bed_hours':r['bed_hours'],'transfers':r['transfers'],'seat_switches':r['seat_switches'],
+            'mixed':r['mixed'],'legs':[
+                {k:l[k] for k in ('train','origin','dest','dep','arr','seat_name','fare')}
+                for l in r['legs']]}
+    system=('你是铁路旅行方案的核心匹配与决策引擎。'
+            '直接根据用户结构化偏好和候选数据独立权衡性价比，不使用固定评分公式。'
+            '优先遵守硬性预算、最长时间及夜间必须卧铺等限制。'
+            '综合比较时间、票价差、白天坐席/夜间卧铺、卧铺连续性、夜间换乘、等待、到发时段、'
+            '同车分段及多段购票失败风险。时间金钱取舍因人而异，不假设更便宜必然更好。'
+            '只从候选ID选择，不得创造车次、票价、席别或声称已出票。'
+            '如果候选数据不足，不得声称全网最优。'
+            '选择至多5个有实际差异的方案并按你的推荐顺序排列，解释每个方案的取舍；'
+            '避免推荐多个几乎相同的方案。只返回 json 对象，格式示例：'
+            '{"summary":"比较依据和局限","matches":[{"id":"3","label":"综合性价比","reason":"推荐原因及代价"}]}。')
+    if not live: system+=' 所有铁路数据均为虚构模拟数据。'
+    payload={'model':model,'messages':[{'role':'system','content':system},
+        {'role':'user','content':json.dumps({'preferences':prefs,'scope':scope or {},'candidates':candidates},ensure_ascii=False)}],
+        'response_format':{'type':'json_object'},'thinking':{'type':'disabled'},'max_tokens':1800}
+    req=urllib.request.Request(base+'/chat/completions',json.dumps(payload,ensure_ascii=False).encode(),
+        {'Authorization':'Bearer '+key,'Content-Type':'application/json'})
+    data=model_request(req,timeout=40)
+    try:
+        obj=json.loads(data['choices'][0]['message']['content'])
+        matches=[]; seen=set()
+        for m in obj['matches']:
+            ident=str(m['id'])
+            if ident not in candidates or ident in seen: continue
+            label=str(m.get('label','AI 推荐'))[:50]
+            reason=str(m.get('reason',''))[:500]
+            if not reason.strip(): continue
+            seen.add(ident)
+            # Only return original backend route object, never model-generated tickets.
+            matches.append({'id':ident,'label':label,'reason':reason,'route':rows[int(ident)-1]})
+            if len(matches)>=5: break
+        if not matches: raise ValueError('未返回有效候选ID')
+        return {'matches':matches,'summary':str(obj.get('summary',''))[:1200]}
+    except (ValueError,TypeError,KeyError,IndexError,AttributeError):
+        raise RuntimeError('DeepSeek 未返回有效匹配结果，已保留原始候选；不使用固定公式冒充 AI 推荐') from None
